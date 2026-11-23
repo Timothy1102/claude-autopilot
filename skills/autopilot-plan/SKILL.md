@@ -22,7 +22,7 @@ List the decisions a worker could get stuck on: product behaviour and edge cases
 
 ## Phase 3 — Write `.autopilot/<plan-id>/SPEC.md`
 
-Pick a short kebab-case plan id (for example `billing-v2`). The spec should contain:
+Pick a short kebab-case plan id (for example `billing-v2`). Plans are local-only: `autopilot validate` adds `.autopilot/` to `.git/info/exclude`, so never `git add` or commit anything in it. The spec should contain:
 
 - **Goal** and **non-goals**.
 - **Decisions**: each with the choice and the reason, numbered (D1, D2…) so tasks can cite them.

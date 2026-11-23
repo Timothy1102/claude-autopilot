@@ -638,6 +638,32 @@ def git(cwd, *args, check=True) -> str:
     return run(["git", *args], cwd, check=check).stdout.strip()
 
 
+PLAN_ROOT = ".autopilot"
+PLAN_LOGS = {"PROGRESS.md": "# Progress log\n", "DECISIONS.md": "# Decisions made by workers\n"}
+
+
+def ignore_plan_dirs(plan_dir: Path) -> list:
+    """Keep plans out of git for good: add `.autopilot/` (and the plan's own directory when it lives
+    elsewhere) to the repo's .git/info/exclude. That file is local and shared by every worktree of
+    the repo, so no tracked file changes and nothing under it is ever committed or pushed.
+    Returns the repo-relative patterns that were added."""
+    repo = Path(git(plan_dir, "rev-parse", "--show-toplevel"))
+    rel = plan_dir.resolve().relative_to(repo.resolve())
+    wanted = [f"/{PLAN_ROOT}/"]
+    if rel.parts and rel.parts[0] != PLAN_ROOT:
+        wanted.append(f"/{rel.as_posix()}/")
+    exclude = Path(git(repo, "rev-parse", "--git-path", "info/exclude"))
+    if not exclude.is_absolute():
+        exclude = repo / exclude
+    have = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
+    added = [w for w in wanted if w not in have]
+    if added:
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a", encoding="utf-8") as f:
+            f.write("\n" + "\n".join(added) + "\n")
+    return added
+
+
 # --------------------------------------------------------------------------- plan
 
 def load_plan(tasks_path: Path):
@@ -788,6 +814,7 @@ class Runner:
         self.plan_dir = tasks_path.parent
         self.repo = Path(git(self.plan_dir, "rev-parse", "--show-toplevel"))
         self.rel = self.plan_dir.relative_to(self.repo)
+        self.plan_excl = f":(exclude){self.rel.as_posix()}"   # pathspec: leave the plan directory alone
         self.plan, self.d, errors, warnings = load_plan(tasks_path)
         if errors:
             raise SystemExit("Plan is invalid:\n  " + "\n  ".join(errors))
@@ -853,14 +880,11 @@ class Runner:
 
     # ---- worktree
     def ensure_worktree(self):
-        exclude = Path(git(self.repo, "rev-parse", "--git-path", "info/exclude"))
-        if not exclude.is_absolute():
-            exclude = self.repo / exclude
-        line = f"/{self.rel.as_posix()}/run/"
-        if line not in (exclude.read_text() if exclude.exists() else ""):
-            exclude.parent.mkdir(parents=True, exist_ok=True)
-            with exclude.open("a") as f:
-                f.write(f"\n{line}\n")
+        ignore_plan_dirs(self.plan_dir)
+        if git(self.repo, "ls-files", "--", str(self.rel)):
+            self.log(f"warning: {self.rel.as_posix()} is already tracked by git, so ignoring it has no effect "
+                     f"there. Untrack it with `git rm -r --cached {self.rel.as_posix()}` (autopilot itself "
+                     "never commits it).")
 
         created = False
         if not self.wt.exists():
@@ -874,7 +898,7 @@ class Runner:
             if not has_branch:
                 self.state["base_commit"] = git(self.wt, "rev-parse", "HEAD")   # for {changed_files} in the final gate
             self.log(f"created worktree {self.wt} on branch {self.branch} (from {base})")
-        elif git(self.wt, "status", "--porcelain"):
+        elif git(self.wt, "status", "--porcelain", "--", ".", self.plan_excl):
             if self.crashed or self.args.force_clean:
                 # Leftovers of an unverified attempt from a run that was killed (e.g. herdr server
                 # restart or reboot); they were never committed, so discarding them is safe.
@@ -886,23 +910,25 @@ class Runner:
                     "or rerun with --force-clean to discard them."
                 )
 
+        # The plan is ignored by git, so a fresh worktree does not have it: copy it in (SPEC.md,
+        # tasks.json, anything else in the plan directory) on every run so edits are picked up.
+        # PROGRESS.md / DECISIONS.md are only seeded, never overwritten, since the worktree owns them.
         self.wt_plan = self.wt / self.rel
         self.wt_plan.mkdir(parents=True, exist_ok=True)
         for src in self.plan_dir.rglob("*"):
             relp = src.relative_to(self.plan_dir)
-            if src.is_dir() or relp.parts[0] == "run" or relp.name in ("PROGRESS.md", "DECISIONS.md"):
+            if src.is_dir() or relp.parts[0] == "run":
                 continue
             dst = self.wt_plan / relp
+            if relp.name in PLAN_LOGS and dst.exists():
+                continue
             if not dst.exists() or dst.read_bytes() != src.read_bytes():
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
-        for name, header in (("PROGRESS.md", "# Progress log\n"), ("DECISIONS.md", "# Decisions made by workers\n")):
+        for name, header in PLAN_LOGS.items():
             p = self.wt_plan / name
             if not p.exists():
                 p.write_text(header, encoding="utf-8")
-        self.stage()
-        if run(["git", "diff", "--cached", "--quiet"], self.wt, check=False).returncode != 0:
-            git(self.wt, "commit", "-m", f"autopilot({self.pid}): sync plan")
 
         # A failed setup leaves a half-prepared worktree; remember that so the next run retries it
         # instead of silently skipping setup because the worktree already exists.
@@ -920,10 +946,10 @@ class Runner:
             marker.unlink()
 
     def stage(self):
-        """Stage everything in the worktree. The plan directory is force-added so it is tracked even
-        when the project's .gitignore ignores it (e.g. `.autopilot`); run/ stays out."""
+        """Stage everything in the worktree except the plan directory, which is local-only: it is
+        git-ignored, and the pathspec keeps it out even if a branch from an older version tracks it."""
         git(self.wt, "add", "-A")
-        git(self.wt, "add", "-A", "-f", "--", str(self.rel), f":(exclude){self.rel.as_posix()}/run")
+        git(self.wt, "reset", "-q", "--", str(self.rel), check=False)
 
     def reset_clean(self):
         git(self.wt, "reset", "--hard", "-q", "HEAD")
@@ -1123,11 +1149,12 @@ class Runner:
         return fast, heavy
 
     def _is_plan_log(self, path):
-        return path in {(self.rel / n).as_posix() for n in ("PROGRESS.md", "DECISIONS.md")}
+        rel = self.rel.as_posix()
+        return path == rel or path.startswith(rel + "/")
 
     def tree_key(self):
         """Fingerprint of the content of the worktree (tracked + untracked, not ignored files), ignoring
-        the two logs the orchestrator itself appends to. Equal key = a passed check is still valid."""
+        the plan directory (the orchestrator itself appends to the logs in it). Equal key = a passed check is still valid."""
         self.stage()
         entries = git(self.wt, "ls-files", "-s").splitlines()
         keep = [e for e in entries if not self._is_plan_log(e.split("\t", 1)[-1])]
@@ -1441,9 +1468,7 @@ class Runner:
         if not cap:
             return None
         self.stage()
-        diff = git(self.wt, "diff", "--cached", start_head, "--", ".",
-                   f":(exclude){self.rel.as_posix()}/PROGRESS.md", f":(exclude){self.rel.as_posix()}/DECISIONS.md",
-                   check=False)
+        diff = git(self.wt, "diff", "--cached", start_head, "--", ".", self.plan_excl, check=False)
         if not diff.strip():
             return None
         path = self.run_dir / "logs" / f"{tid}-a{attempt}.diff"
@@ -1474,8 +1499,15 @@ class Runner:
         return True, "", ""
 
     def commit_task(self, task, attempt, model, effort, so, summary):
-        """Append to PROGRESS.md and commit. Returns (ok, problem)."""
+        """Commit the task, then append to PROGRESS.md. Returns (ok, problem).
+        PROGRESS.md lives in the git-ignored plan directory, so it is not part of the commit; the
+        commit is allowed to be empty (e.g. a read-only review task) so every task still gets one."""
         tid = task["id"]
+        self.stage()
+        c = run(["git", "commit", "--allow-empty", "-m", f"{self.pid}({tid}): {task['title']}", "-m", summary[:3000]],
+                self.wt, check=False)
+        if c.returncode != 0:
+            return False, "The git pre-commit hook rejected the change:\n" + tail(c.stdout + c.stderr, 3000)
         with (self.wt_plan / "PROGRESS.md").open("a", encoding="utf-8") as f:
             f.write(f"\n## {tid} — {task['title']}\n- Done on attempt {attempt} ({model}, {effort})\n"
                     f"- Summary: {summary}\n")
@@ -1483,12 +1515,21 @@ class Runner:
                 f.write(f"- Notes for next tasks: {so['notes_for_next_tasks']}\n")
             for dcs in so.get("decisions", []):
                 f.write(f"- Decision: {dcs}\n")
-        self.stage()
-        c = run(["git", "commit", "-m", f"{self.pid}({tid}): {task['title']}", "-m", summary[:3000]],
-                self.wt, check=False)
-        if c.returncode != 0:
-            return False, "The git pre-commit hook rejected the change:\n" + tail(c.stdout + c.stderr, 3000)
+        self.mirror_plan_back()
         return True, ""
+
+    def mirror_plan_back(self):
+        """Copy what workers wrote in the plan directory (PROGRESS.md, DECISIONS.md, REVIEW.md, ...)
+        back to the plan directory of the main checkout, so it can be read there. The inputs
+        (SPEC.md, tasks.json) always flow the other way and are never overwritten."""
+        for src in self.wt_plan.rglob("*"):
+            relp = src.relative_to(self.wt_plan)
+            if src.is_dir() or relp.parts[0] == "run" or relp.as_posix() in ("SPEC.md", self.tasks_path.name):
+                continue
+            dst = self.plan_dir / relp
+            if not dst.exists() or dst.read_bytes() != src.read_bytes():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
 
     def _resume(self, *, task, model, effort, rules, tag, data, message, first_prompt):
         """Hand a message back to the worker's own session (fix-up round, environment recovered).
@@ -1990,6 +2031,10 @@ def main():
     tasks_path = Path(args.tasks).resolve()
     if args.cmd == "validate":
         _, _, errors, warnings = load_plan(tasks_path)
+        try:
+            ignore_plan_dirs(tasks_path.parent)
+        except (RuntimeError, ValueError, OSError):
+            pass    # not inside a git repo: nothing to ignore
         for w in warnings:
             print("warning:", w)
         for e in errors:

@@ -81,6 +81,121 @@ class Cli(unittest.TestCase):
             self.assertIn("INVALID", r.stdout + r.stderr)
 
 
+def sh(cwd, *cmd):
+    return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class PlanStaysLocal(unittest.TestCase):
+    """`.autopilot/` is git-ignored: never committed, but fully present in the worktree."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name).resolve() / "repo"
+        self.repo.mkdir()
+        sh(self.repo, "git", "init", "-q", "-b", "main")
+        sh(self.repo, "git", "config", "user.email", "t@example.com")
+        sh(self.repo, "git", "config", "user.name", "t")
+        (self.repo / "app.txt").write_text("hello\n")
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-q", "-m", "init")
+        self.plan_dir = self.repo / ".autopilot" / "demo"
+        self.plan_dir.mkdir(parents=True)
+        shutil.copy(EXAMPLES / "tasks.example.json", self.plan_dir / "tasks.json")
+        plan = json.loads((self.plan_dir / "tasks.json").read_text())
+        plan["plan_id"] = "demo"
+        plan["defaults"]["setup"] = []
+        (self.plan_dir / "tasks.json").write_text(json.dumps(plan))
+        (self.plan_dir / "SPEC.md").write_text("# spec\n")
+
+    def runner(self):
+        args = autopilot.argparse.Namespace(dry_run=True, retry_failed=False, force_clean=False, claude_bin="claude")
+        return autopilot.Runner(self.plan_dir / "tasks.json", args)
+
+    def test_validate_ignores_the_whole_directory(self):
+        r = run_cli("validate", str(self.plan_dir / "tasks.json"), cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("/.autopilot/", (self.repo / ".git" / "info" / "exclude").read_text())
+        self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
+        self.assertEqual(sh(self.repo, "git", "ls-files", ".autopilot"), "")
+
+    def test_ignore_is_idempotent(self):
+        self.assertEqual(autopilot.ignore_plan_dirs(self.plan_dir), ["/.autopilot/"])
+        self.assertEqual(autopilot.ignore_plan_dirs(self.plan_dir), [])
+
+    def test_worktree_has_the_plan_but_never_commits_it(self):
+        r = self.runner()
+        r.ensure_worktree()
+        wt_plan = r.wt / ".autopilot" / "demo"
+        self.assertEqual((wt_plan / "SPEC.md").read_text(), "# spec\n")
+        self.assertTrue((wt_plan / "tasks.json").exists())
+        self.assertTrue((wt_plan / "PROGRESS.md").exists())
+        self.assertEqual(sh(r.wt, "git", "status", "--porcelain"), "")
+        # no "sync plan" commit and nothing tracked from the plan directory
+        self.assertEqual(sh(r.wt, "git", "rev-parse", "HEAD"), sh(self.repo, "git", "rev-parse", "main"))
+        self.assertEqual(sh(r.wt, "git", "ls-files", ".autopilot"), "")
+
+        # a commit made for a task contains the code change but not the plan; PROGRESS.md is mirrored back
+        (r.wt / "new.txt").write_text("x\n")
+        (wt_plan / "REVIEW.md").write_text("review\n")
+        task = {"id": "T01", "title": "Do it"}
+        ok, problem = r.commit_task(task, 1, "m", "low", {"decisions": ["D"]}, "did it")
+        self.assertTrue(ok, problem)
+        files = sh(r.wt, "git", "show", "--name-only", "--format=", "HEAD").split()
+        self.assertEqual(files, ["new.txt"])
+        self.assertIn("did it", (wt_plan / "PROGRESS.md").read_text())
+        self.assertIn("did it", (self.plan_dir / "PROGRESS.md").read_text())
+        self.assertEqual((self.plan_dir / "REVIEW.md").read_text(), "review\n")
+        self.assertEqual(sh(r.wt, "git", "status", "--porcelain"), "")
+
+        # reset keeps the (ignored) plan files; a task without code changes still gets a commit
+        r.reset_clean()
+        self.assertTrue((wt_plan / "SPEC.md").exists())
+        ok, problem = r.commit_task({"id": "T02", "title": "Review"}, 1, "m", "low", {}, "read only")
+        self.assertTrue(ok, problem)
+        self.assertEqual(sh(r.wt, "git", "show", "--name-only", "--format=", "HEAD"), "")
+
+    def test_rerun_picks_up_plan_edits_and_keeps_logs(self):
+        r = self.runner()
+        r.ensure_worktree()
+        wt_plan = r.wt / ".autopilot" / "demo"
+        (wt_plan / "PROGRESS.md").write_text("worktree owns this\n")
+        (self.plan_dir / "SPEC.md").write_text("# spec v2\n")
+        r2 = self.runner()
+        r2.ensure_worktree()
+        self.assertEqual((wt_plan / "SPEC.md").read_text(), "# spec v2\n")
+        self.assertEqual((wt_plan / "PROGRESS.md").read_text(), "worktree owns this\n")
+        self.assertEqual(sh(r2.wt, "git", "status", "--porcelain"), "")
+
+    def test_recreated_worktree_is_seeded_with_the_mirrored_logs(self):
+        (self.plan_dir / "PROGRESS.md").write_text("earlier work\n")
+        r = self.runner()
+        r.ensure_worktree()
+        self.assertEqual((r.wt / ".autopilot" / "demo" / "PROGRESS.md").read_text(), "earlier work\n")
+
+    def test_legacy_tracked_plan_is_never_staged(self):
+        (self.plan_dir / "PROGRESS.md").write_text("old\n")
+        sh(self.repo, "git", "add", "-f", ".autopilot")
+        sh(self.repo, "git", "commit", "-q", "-m", "legacy: plan committed")
+        r = self.runner()
+        r.ensure_worktree()
+        self.assertEqual(sh(r.wt, "git", "status", "--porcelain", "--", ".", r.plan_excl), "")
+        (r.wt / ".autopilot" / "demo" / "PROGRESS.md").write_text("changed\n")
+        (r.wt / "new.txt").write_text("x\n")
+        ok, problem = r.commit_task({"id": "T01", "title": "t"}, 1, "m", "low", {}, "s")
+        self.assertTrue(ok, problem)
+        self.assertEqual(sh(r.wt, "git", "show", "--name-only", "--format=", "HEAD").split(), ["new.txt"])
+
+    def test_tree_key_ignores_the_plan_directory(self):
+        r = self.runner()
+        r.ensure_worktree()
+        before = r.tree_key()
+        (r.wt / ".autopilot" / "demo" / "PROGRESS.md").write_text("more\n")
+        self.assertEqual(r.tree_key(), before)
+        (r.wt / "new.txt").write_text("x\n")
+        self.assertNotEqual(r.tree_key(), before)
+
+
 class Repo(unittest.TestCase):
     def test_example_plan_ids_are_unique_and_deps_exist(self):
         plan = json.loads((EXAMPLES / "tasks.example.json").read_text())

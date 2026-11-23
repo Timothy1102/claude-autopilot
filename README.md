@@ -196,7 +196,7 @@ tests/                       # smoke tests (python -m unittest)
 install.sh                   # installs the command and the skill
 ```
 
-In the repo you're working on, each plan lives in `.autopilot/<plan-id>/`. The `run/` directory (state, per-session JSONL logs, `live.log`, `REPORT.md`) is added to `.git/info/exclude` automatically. `PROGRESS.md` and `DECISIONS.md` live in the worktree and travel with each commit so later workers know what earlier ones did.
+In the repo you're working on, each plan lives in `.autopilot/<plan-id>/` and is **local-only**: `autopilot validate` and `autopilot run` add `.autopilot/` to `.git/info/exclude` (shared by all worktrees, no tracked file changes), and autopilot never stages or commits anything inside it, so plans are never pushed. Every `autopilot run` copies the plan (`SPEC.md`, `tasks.json`, …) into the worktree's own `.autopilot/<plan-id>/`, so workers have the full context there. The `run/` directory (state, per-session JSONL logs, `live.log`, `REPORT.md`) stays in your checkout. `PROGRESS.md` and `DECISIONS.md` are kept in the worktree for later workers and copied back to your plan directory after each task, along with files like `REVIEW.md`, so you can read them locally. If `.autopilot/` was already committed in your repo, untrack it once with `git rm -r --cached .autopilot`.
 
 ## Contributing
 
