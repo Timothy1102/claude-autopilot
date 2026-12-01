@@ -769,6 +769,33 @@ def topo_order(tasks):
     return order
 
 
+# What a task asks for. Recorded when it is done, so an edit made afterwards can be flagged:
+# a done task is never run again, so editing it changes nothing (a follow-up task is needed).
+FINGERPRINT_KEYS = ("instructions", "acceptance", "verify")
+
+
+def task_fingerprint(task) -> str:
+    blob = json.dumps({k: task.get(k) for k in FINGERPRINT_KEYS}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def plan_drift(plan, state) -> list:
+    """How tasks.json was edited since the run started, as warnings: done tasks whose definition
+    changed (they are not redone) and tasks with run state that are no longer in the plan."""
+    tasks = {t.get("id"): t for t in (plan or {}).get("tasks") or []}
+    notes = []
+    for tid, s in ((state or {}).get("tasks") or {}).items():
+        t, status = tasks.get(tid), s.get("status")
+        if t is None:
+            notes.append(f"{tid} ({status}) is no longer in tasks.json; its run state is set aside"
+                         + ("; its commit stays on the branch (removing a done task does not undo it)"
+                            if status == "done" else ""))
+        elif status == "done" and s.get("fingerprint") and s["fingerprint"] != task_fingerprint(t):
+            notes.append(f"{tid} is done, but its instructions / acceptance / verify changed since. Done tasks "
+                         "are never run again, so the edit has no effect: add a follow-up task for the change")
+    return notes
+
+
 def _family(model):
     for i, fam in enumerate(MODEL_RANK):
         if fam in model:
@@ -848,12 +875,31 @@ class Runner:
         st["plan_id"] = self.plan["plan_id"]
         st.setdefault("elapsed_seconds", 0.0)
         st.setdefault("first_started_at", ts())
-        for t in self.plan["tasks"]:
-            s = st["tasks"].setdefault(t["id"], {"status": "pending", "attempts": 0, "cost_usd": 0.0, "history": []})
+        for w in plan_drift(self.plan, st):
+            self.log("warning: plan changed: " + w)
+        # Tasks taken out of tasks.json (a revised plan) keep their history and cost under
+        # removed_tasks, so they no longer hold back the final gate; a task id that comes back gets
+        # its old state back. Their cost stays in total_cost_usd.
+        ids = [t["id"] for t in self.plan["tasks"]]
+        removed = st.get("removed_tasks", {})
+        for tid in ids:
+            if tid not in st["tasks"] and tid in removed:
+                st["tasks"][tid] = removed.pop(tid)
+        for tid, s in st["tasks"].items():
             if s["status"] == "running":
                 s["status"] = "pending"
                 self._refund_attempt(s)
-                self.crashed = True
+                self.crashed = True     # its leftovers in the worktree get discarded
+        for tid in [x for x in st["tasks"] if x not in ids]:
+            removed[tid] = st["tasks"].pop(tid)
+        if removed:
+            st["removed_tasks"] = removed
+        else:
+            st.pop("removed_tasks", None)
+        for t in self.plan["tasks"]:
+            s = st["tasks"].setdefault(t["id"], {"status": "pending", "attempts": 0, "cost_usd": 0.0, "history": []})
+            if s["status"] == "done" and not s.get("fingerprint"):
+                s["fingerprint"] = task_fingerprint(t)   # state from before fingerprints: take it as is
             if getattr(self.args, "retry_failed", False) and s["status"] in ("failed", "blocked", "skipped"):
                 s.update(status="pending", attempts=0)
                 s.pop("reason", None)
@@ -1645,7 +1691,8 @@ class Runner:
                     ok, problem = self.commit_task(task, attempt, model, effort, so, summary)
                     outcome = "" if ok else "commit-hook-failed"
                 if ok:
-                    st.update(status="done", summary=summary, commit=git(self.wt, "rev-parse", "--short", "HEAD"))
+                    st.update(status="done", summary=summary, commit=git(self.wt, "rev-parse", "--short", "HEAD"),
+                              fingerprint=task_fingerprint(task))
                     st.pop("last_feedback", None)
                     st.pop("last_diff", None)
                     finish("done")
@@ -1703,6 +1750,7 @@ class Runner:
             print(f"  environment healthcheck: {len(d['healthcheck'])} cmd"
                   f"{' before every attempt and on failures' if d['healthcheck'] else ' (none: outages fail tasks)'}"
                   f"; accounts: {', '.join(a['label'] for a in self.accounts)}\n")
+            started = self.state_path.exists()     # a plan that already ran: show where each task stands
             for i, t in enumerate(order):
                 m, e = pick_model(t, self.d, 1)
                 m2, e2 = pick_model(t, self.d, 2)
@@ -1710,7 +1758,8 @@ class Runner:
                 tier = "full" if d["full_verify"] and self.wants_full(t, i) else "fast"
                 if t.get("skip_default_verify"):
                     tier += "*"
-                print(f"  {t['id']:<6} {m}/{e:<7} (retry: {m2}/{e2})  verify={tier:<5} deps={deps}  {t['title']}")
+                status = f"{self.state['tasks'][t['id']]['status']:<8} " if started else ""
+                print(f"  {t['id']:<6} {status}{m}/{e:<7} (retry: {m2}/{e2})  verify={tier:<5} deps={deps}  {t['title']}")
             print("\n  verify=fast* means defaults.verify is skipped for that task (skip_default_verify)")
             return
         for a in self.accounts:
@@ -1892,6 +1941,9 @@ class Runner:
                  f"- Tasks NOT done: {', '.join(todo_tasks) or '-'}",
                  f"- Final verification: {self._final_line()}",
                  *([f"- Stopped early: {self.state['stop_reason']}"] if self.state.get("stop_reason") else []),
+                 *(["- Removed from the plan (cost still counted): "
+                    + ", ".join(f"{k} ({v['status']})" for k, v in self.state["removed_tasks"].items())]
+                   if self.state.get("removed_tasks") else []),
                  f"- Branch: `{self.branch}`", f"- Worktree: `{self.wt}`",
                  f"- Estimated cost so far: ${self.state['total_cost_usd']:.2f}",
                  f"- Run time so far: {fmt_dur(self.state['elapsed_seconds'])} "
@@ -2030,7 +2082,14 @@ def main():
 
     tasks_path = Path(args.tasks).resolve()
     if args.cmd == "validate":
-        _, _, errors, warnings = load_plan(tasks_path)
+        plan, _, errors, warnings = load_plan(tasks_path)
+        state_path = tasks_path.parent / "run" / "state.json"
+        if plan and state_path.exists():
+            try:
+                warnings += ["plan changed: " + w
+                             for w in plan_drift(plan, json.loads(state_path.read_text(encoding="utf-8")))]
+            except ValueError:
+                warnings.append(f"cannot parse {state_path}")
         try:
             ignore_plan_dirs(tasks_path.parent)
         except (RuntimeError, ValueError, OSError):

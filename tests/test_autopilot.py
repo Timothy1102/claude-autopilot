@@ -85,8 +85,8 @@ def sh(cwd, *cmd):
     return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
-class PlanStaysLocal(unittest.TestCase):
-    """`.autopilot/` is git-ignored: never committed, but fully present in the worktree."""
+class PlanRepo:
+    """A throwaway git repo with the example plan at .autopilot/demo/."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -108,9 +108,14 @@ class PlanStaysLocal(unittest.TestCase):
         (self.plan_dir / "tasks.json").write_text(json.dumps(plan))
         (self.plan_dir / "SPEC.md").write_text("# spec\n")
 
-    def runner(self):
-        args = autopilot.argparse.Namespace(dry_run=True, retry_failed=False, force_clean=False, claude_bin="claude")
+    def runner(self, retry_failed=False):
+        args = autopilot.argparse.Namespace(dry_run=True, retry_failed=retry_failed, force_clean=False,
+                                            claude_bin="claude")
         return autopilot.Runner(self.plan_dir / "tasks.json", args)
+
+
+class PlanStaysLocal(PlanRepo, unittest.TestCase):
+    """`.autopilot/` is git-ignored: never committed, but fully present in the worktree."""
 
     def test_validate_ignores_the_whole_directory(self):
         r = run_cli("validate", str(self.plan_dir / "tasks.json"), cwd=self.repo)
@@ -194,6 +199,123 @@ class PlanStaysLocal(unittest.TestCase):
         self.assertEqual(r.tree_key(), before)
         (r.wt / "new.txt").write_text("x\n")
         self.assertNotEqual(r.tree_key(), before)
+
+
+class RevisedPlan(PlanRepo, unittest.TestCase):
+    """tasks.json edited after a run started (e.g. by /autopilot-revise): done work is kept."""
+
+    def plan(self):
+        return json.loads((self.plan_dir / "tasks.json").read_text())
+
+    def write_plan(self, plan):
+        (self.plan_dir / "tasks.json").write_text(json.dumps(plan))
+
+    def write_state(self, tasks, **extra):
+        run_dir = self.plan_dir / "run"
+        run_dir.mkdir(exist_ok=True)
+        st = {"plan_id": "demo", "total_cost_usd": 3.0, "elapsed_seconds": 0.0, "tasks": tasks, **extra}
+        (run_dir / "state.json").write_text(json.dumps(st))
+
+    @staticmethod
+    def entry(status, **kw):
+        return {"status": status, "attempts": 1, "cost_usd": 1.0, "history": [], **kw}
+
+    def test_removed_task_is_set_aside_and_comes_back_with_its_state(self):
+        t01 = self.plan()["tasks"][0]
+        self.write_state({"T01": self.entry("done", fingerprint=autopilot.task_fingerprint(t01)),
+                          "T99": self.entry("failed", last_feedback="boom")})
+        r = self.runner()
+        self.assertNotIn("T99", r.state["tasks"])
+        self.assertEqual(r.state["removed_tasks"]["T99"]["last_feedback"], "boom")
+        self.assertEqual(r.state["tasks"]["T01"]["status"], "done")
+        self.assertEqual(r.state["total_cost_usd"], 3.0)
+        # only tasks of the current plan count, so a removed task cannot hold back the final gate
+        self.assertEqual(set(r.state["tasks"]), {t["id"] for t in self.plan()["tasks"]})
+        r.write_report()
+        self.assertIn("Removed from the plan (cost still counted): T99 (failed)",
+                      (self.plan_dir / "run" / "REPORT.md").read_text())
+
+        plan = self.plan()
+        plan["tasks"].append({"id": "T99", "title": "back", "instructions": "x"})
+        self.write_plan(plan)
+        self.write_state(r.state["tasks"], removed_tasks=r.state["removed_tasks"])
+        r2 = self.runner()
+        self.assertEqual(r2.state["tasks"]["T99"]["status"], "failed")
+        self.assertNotIn("removed_tasks", r2.state)
+
+    def test_dry_run_shows_where_each_task_stands_once_started(self):
+        tasks_json = str(self.plan_dir / "tasks.json")
+        r = run_cli("run", tasks_json, "--dry-run", cwd=self.repo)
+        self.assertNotIn("pending", r.stdout)
+        self.write_state({"T01": self.entry("done")})
+        r = run_cli("run", tasks_json, "--dry-run", cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"T01\s+done\s")
+        self.assertRegex(r.stdout, r"T02\s+pending\s")
+
+    def test_running_task_that_was_removed_still_counts_as_a_crash(self):
+        self.write_state({"T99": self.entry("running")})
+        r = self.runner()
+        self.assertTrue(r.crashed)
+        self.assertEqual(r.state["removed_tasks"]["T99"]["status"], "pending")
+
+    def test_done_task_gets_a_fingerprint_when_state_predates_them(self):
+        self.write_state({"T01": self.entry("done")})
+        r = self.runner()
+        self.assertEqual(r.state["tasks"]["T01"]["fingerprint"],
+                         autopilot.task_fingerprint(self.plan()["tasks"][0]))
+
+    def test_fingerprint_ignores_model_and_deps(self):
+        t = {"id": "T01", "instructions": "do x", "acceptance": ["a"], "model": "m1", "depends_on": []}
+        fp = autopilot.task_fingerprint(t)
+        self.assertEqual(autopilot.task_fingerprint({**t, "model": "m2", "effort": "high",
+                                                     "depends_on": ["T00"]}), fp)
+        self.assertNotEqual(autopilot.task_fingerprint({**t, "instructions": "do y"}), fp)
+
+    def test_validate_warns_about_edits_to_done_tasks_and_removed_tasks(self):
+        plan = self.plan()
+        t01 = plan["tasks"][0]
+        self.write_state({"T01": self.entry("done", fingerprint=autopilot.task_fingerprint(t01)),
+                          "T02": self.entry("pending"),
+                          "T99": self.entry("done")})
+        tasks_json = str(self.plan_dir / "tasks.json")
+        r = run_cli("validate", tasks_json, cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("T01 is done", r.stdout)
+        self.assertIn("T99 (done) is no longer in tasks.json", r.stdout)
+
+        t01["instructions"] += " Also do something else."
+        plan["tasks"][1]["instructions"] += " Pending tasks may change freely."
+        self.write_plan(plan)
+        r = run_cli("validate", tasks_json, cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("T01 is done, but its instructions / acceptance / verify changed", r.stdout)
+        self.assertNotIn("T02", r.stdout)
+
+
+class Skills(unittest.TestCase):
+    """Every skill in skills/ is installable: frontmatter with a matching name and a description."""
+
+    def test_skills_have_frontmatter(self):
+        dirs = sorted(p for p in (ROOT / "skills").iterdir() if p.is_dir())
+        self.assertEqual([p.name for p in dirs], ["autopilot-explain", "autopilot-plan", "autopilot-revise"])
+        for d in dirs:
+            text = (d / "SKILL.md").read_text()
+            self.assertTrue(text.startswith("---\n"), d.name)
+            front = text.split("---\n", 2)[1]
+            fields = dict(line.split(": ", 1) for line in front.strip().splitlines())
+            self.assertEqual(fields.get("name"), d.name)
+            self.assertGreater(len(fields.get("description", "")), 40, d.name)
+
+    def test_install_script_installs_every_skill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin", "HOME": tmp,
+                   "BIN_DIR": f"{tmp}/bin", "CLAUDE_CONFIG_DIR": f"{tmp}/cfg"}
+            r = subprocess.run(["bash", str(ROOT / "install.sh")], env=env, capture_output=True, text=True,
+                               timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            for name in ("autopilot-plan", "autopilot-revise", "autopilot-explain"):
+                self.assertTrue((Path(tmp) / "cfg" / "skills" / name / "SKILL.md").exists(), name)
 
 
 class Repo(unittest.TestCase):

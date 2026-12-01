@@ -66,7 +66,7 @@ git clone https://github.com/Timothy1102/claude-autopilot ~/.claude-autopilot
 ~/.claude-autopilot/install.sh
 ```
 
-This creates the `autopilot` command in `~/.local/bin` and installs the `/autopilot-plan` skill into `~/.claude/skills/`. Make sure `~/.local/bin` is on your `PATH`. Verify with `autopilot --version`.
+This creates the `autopilot` command in `~/.local/bin` and installs the `/autopilot-plan`, `/autopilot-revise` and `/autopilot-explain` skills into `~/.claude/skills/`. Make sure `~/.local/bin` is on your `PATH`. Verify with `autopilot --version`.
 
 ### 1. Plan (you're present, ~20–60 minutes)
 
@@ -98,13 +98,32 @@ The script creates a dedicated git worktree at `../<repo>.autopilot-<plan-id>` o
 
 - Read `.autopilot/<plan-id>/run/REPORT.md`: status table, costs, and a "Needs you" section with open questions and last errors.
 - Review the work with `git log` and `git diff main...autopilot/<plan-id>`.
-- If there are open questions, add the decisions to `SPEC.md` (or edit `tasks.json`) in your main checkout, then resume:
+- Ask about anything with `/autopilot-explain`, for example `/autopilot-explain why did T05 fail and why was T07 skipped?`. It reads the plan, state, logs and commits, and answers with evidence. It never changes anything.
+- If there are open questions or failed tasks, answer or fix them with `/autopilot-revise` (see below), then resume with the command it gives you, for example:
 
 ```bash
 autopilot run .autopilot/billing-v2/tasks.json --retry-failed
 ```
 
 When you're happy, merge the branch or open a PR.
+
+### Change the plan (any time)
+
+Plans change: a new feature, a decision you'd make differently, a task that keeps failing. Don't re-plan; revise:
+
+```bash
+claude --model claude-opus-5-5 --effort xhigh
+> /autopilot-revise billing-v2: also support credit notes, and round per line instead of per invoice
+```
+
+The skill loads the plan and its run state, asks only about what the change introduces, and shows you the edit before writing it. Then it extends `SPEC.md` and `tasks.json`:
+
+- Done tasks are kept and never run again. A change to finished work becomes a new follow-up task that names the commit it builds on.
+- Pending tasks are edited in place.
+- New decisions get the next free number; replaced decisions are marked superseded.
+- Each revision is logged in `SPEC.md` and snapshotted in `run/revisions/R<n>/`.
+
+Re-running the same command then runs only the new and unfinished work on the same branch. `autopilot validate` warns if a done task's definition was edited (that has no effect) or a task with run state was removed.
 
 Want to try the CLI without spending anything? Copy [`examples/`](examples/) into a git repo and run `autopilot validate examples/tasks.example.json` and `autopilot run examples/tasks.example.json --dry-run`.
 
@@ -142,7 +161,7 @@ Options for `run` / `herdr`:
 
 | Option | Meaning |
 |---|---|
-| `--dry-run` | Print the model/effort for each task's first attempt and retry, without running anything |
+| `--dry-run` | Print the model/effort for each task's first attempt and retry (and each task's status once the plan has run), without running anything |
 | `--retry-failed` | Reset failed / blocked / skipped tasks to pending |
 | `--only T03,T04` | Run only the listed task ids |
 | `--max-total-usd N` | Stop the whole run once estimated total cost exceeds N |
@@ -188,12 +207,14 @@ autopilot fits best for an ordered chain of tasks on your own machine or server,
 autopilot.py                 # the orchestrator (standard library only)
 prompts/worker.md            # rules for workers, loaded via --append-system-prompt-file
 prompts/reviewer.md          # rules for the reviewer
-skills/autopilot-plan/       # the /autopilot-plan skill used in the planning session
+skills/autopilot-plan/       # /autopilot-plan: the planning session
+skills/autopilot-revise/     # /autopilot-revise: change a plan that may be partly run, keeping done work
+skills/autopilot-explain/    # /autopilot-explain: read-only answers about a plan or the tool
 examples/                    # sample plan (tasks.example.json) and spec
 docs/                        # configuration and herdr guides
 assets/                      # logo and illustrations
 tests/                       # smoke tests (python -m unittest)
-install.sh                   # installs the command and the skill
+install.sh                   # installs the command and the skills
 ```
 
 In the repo you're working on, each plan lives in `.autopilot/<plan-id>/` and is **local-only**: `autopilot validate` and `autopilot run` add `.autopilot/` to `.git/info/exclude` (shared by all worktrees, no tracked file changes), and autopilot never stages or commits anything inside it, so plans are never pushed. Every `autopilot run` copies the plan (`SPEC.md`, `tasks.json`, …) into the worktree's own `.autopilot/<plan-id>/`, so workers have the full context there. The `run/` directory (state, per-session JSONL logs, `live.log`, `REPORT.md`) stays in your checkout. `PROGRESS.md` and `DECISIONS.md` are kept in the worktree for later workers and copied back to your plan directory after each task, along with files like `REVIEW.md`, so you can read them locally. If `.autopilot/` was already committed in your repo, untrack it once with `git rm -r --cached .autopilot`.
