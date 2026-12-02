@@ -33,7 +33,7 @@ You and a strong model settle every decision up front in a `SPEC.md` and a `task
 │ /autopilot-plan          │      │ for each task:               │      │ read REPORT.md      │
 │  → SPEC.md               │ ───► │   worker session (claude -p) │ ───► │ review git diff     │
 │  → tasks.json            │      │   verify → review → commit   │      │ answer open questions│
-│  (20–60 min, you decide) │      │   fix-up / retry / escalate  │      │ merge or open a PR  │
+│  (20–60 min, you decide) │      │   fix-up / retry / escalate  │      │ /autopilot-publish  │
 └──────────────────────────┘      └──────────────────────────────┘      └─────────────────────┘
 ```
 
@@ -66,7 +66,7 @@ git clone https://github.com/Timothy1102/claude-autopilot ~/.claude-autopilot
 ~/.claude-autopilot/install.sh
 ```
 
-This creates the `autopilot` command in `~/.local/bin` and installs the `/autopilot-plan`, `/autopilot-revise` and `/autopilot-explain` skills into `~/.claude/skills/`. Make sure `~/.local/bin` is on your `PATH`. Verify with `autopilot --version`.
+This creates the `autopilot` command in `~/.local/bin` and installs the `/autopilot-plan`, `/autopilot-revise`, `/autopilot-explain` and `/autopilot-publish` skills into `~/.claude/skills/`. Make sure `~/.local/bin` is on your `PATH`. Verify with `autopilot --version`.
 
 ### 1. Plan (you're present, ~20–60 minutes)
 
@@ -105,7 +105,16 @@ The script creates a dedicated git worktree at `../<repo>.autopilot-<plan-id>` o
 autopilot run .autopilot/billing-v2/tasks.json --retry-failed
 ```
 
-When you're happy, merge the branch or open a PR.
+### 4. Publish (when every task is done)
+
+```bash
+claude
+> /autopilot-publish billing-v2
+```
+
+The skill checks that the plan is really finished (every task done, final verification passed at the branch's current commit, no unreviewed edits to the plan, a clean worktree) and lists what you're about to accept: the commits, the diff, decisions workers made on their own and open reviewer findings. You choose how to publish: a merge commit (the default; keeps one commit per task), a pull request, a squash or a fast-forward, and whether to push and clean up.
+
+If `main` moved during the run, it merges `main` into the branch in the worktree first and re-runs the final verification on the combination (`autopilot run` on a finished plan runs only the final gate, at no model cost). Then it merges or opens the PR, never force-pushes or skips hooks, and records the result with `autopilot mark-published`: `REPORT.md` gets a `Published:` line, `PROGRESS.md` an entry, and `autopilot status` shows it. Finally it removes the worktree and the branch if you asked for that. For a PR, run `/autopilot-publish` again once it's merged to record the merge and clean up.
 
 ### Change the plan (any time)
 
@@ -155,6 +164,8 @@ autopilot validate <tasks.json>     # check the plan file for errors
 autopilot run      <tasks.json>     # run the plan in this terminal
 autopilot herdr    <tasks.json>     # start the run in a new herdr workspace and return
 autopilot status   <tasks.json>     # show task states (add --sessions for per-session detail)
+autopilot mark-published <tasks.json> --into main [--method merge|ff|squash|rebase|pr] [--commit SHA] [--pr URL]
+                                    # record that the finished branch was published (used by /autopilot-publish)
 ```
 
 Options for `run` / `herdr`:
@@ -210,6 +221,7 @@ prompts/reviewer.md          # rules for the reviewer
 skills/autopilot-plan/       # /autopilot-plan: the planning session
 skills/autopilot-revise/     # /autopilot-revise: change a plan that may be partly run, keeping done work
 skills/autopilot-explain/    # /autopilot-explain: read-only answers about a plan or the tool
+skills/autopilot-publish/    # /autopilot-publish: verify, merge or open a PR, record it, clean up
 examples/                    # sample plan (tasks.example.json) and spec
 docs/                        # configuration and herdr guides
 assets/                      # logo and illustrations

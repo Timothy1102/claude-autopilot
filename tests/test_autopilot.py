@@ -293,12 +293,127 @@ class RevisedPlan(PlanRepo, unittest.TestCase):
         self.assertNotIn("T02", r.stdout)
 
 
+class Publish(PlanRepo, unittest.TestCase):
+    """`autopilot mark-published` records a finished branch that was merged or opened as a PR."""
+
+    def finish(self, final_ok=True):
+        """Run every task of the plan for real enough: worktree, one commit per task, final gate result."""
+        r = self.runner()
+        r.ensure_worktree()
+        for i, t in enumerate(r.plan["tasks"]):
+            (r.wt / f"f{i}.txt").write_text(t["id"])
+            ok, problem = r.commit_task(t, 1, "m", "low", {}, f"did {t['id']}")
+            self.assertTrue(ok, problem)
+            r.state["tasks"][t["id"]].update(status="done", commit=sh(r.wt, "git", "rev-parse", "--short", "HEAD"),
+                                             fingerprint=autopilot.task_fingerprint(t))
+        r.state["final_verify"] = {"ok": final_ok, "at": "now", "commit": sh(r.wt, "git", "rev-parse", "--short", "HEAD")}
+        r.save()
+        return r
+
+    def mark(self, *args):
+        return run_cli("mark-published", str(self.plan_dir / "tasks.json"), *args, cwd=self.repo)
+
+    def report(self):
+        return (self.plan_dir / "run" / "REPORT.md").read_text()
+
+    def state(self):
+        return json.loads((self.plan_dir / "run" / "state.json").read_text())
+
+    def test_refuses_until_the_plan_is_finished(self):
+        r = self.runner()
+        r.save()
+        res = self.mark("--into", "main")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("tasks not done", res.stderr)
+        self.assertIn("/autopilot-publish", self.report())
+
+    def test_refuses_a_failed_or_stale_final_verification(self):
+        r = self.finish(final_ok=False)
+        res = self.mark("--into", "main")
+        self.assertIn("final verification failed", res.stderr)
+        r.state["final_verify"]["ok"] = True
+        r.save()
+        sh(r.wt, "git", "commit", "-q", "--allow-empty", "-m", "later")
+        res = self.mark("--into", "main")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("has moved", res.stderr)
+
+    def test_refuses_a_merge_that_did_not_happen(self):
+        self.finish()
+        res = self.mark("--into", "main")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("is not merged into main", res.stderr)
+
+    def test_records_a_merge(self):
+        r = self.finish()
+        sh(self.repo, "git", "merge", "-q", "--no-ff", "autopilot/demo", "-m", "Merge autopilot/demo")
+        (r.wt / ".autopilot" / "demo" / "DECISIONS.md").write_text("worker decision\n")
+        res = self.mark("--into", "main")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        pub = self.state()["published"]
+        self.assertEqual(pub["method"], "merge")
+        self.assertEqual(pub["commit"], sh(self.repo, "git", "rev-parse", "main")[:12])
+        self.assertEqual(pub["tasks"], [t["id"] for t in r.plan["tasks"]])
+        report = self.report()
+        self.assertIn("- Published: merged into `main`", report)
+        self.assertIn("Nothing left: the plan is published.", report)
+        self.assertIn("git worktree remove", report)
+        self.assertIn("git branch -d autopilot/demo", report)
+        # mirrored back before the worktree is removed, and logged in both copies of PROGRESS.md
+        self.assertEqual((self.plan_dir / "DECISIONS.md").read_text(), "worker decision\n")
+        self.assertIn("## Published", (self.plan_dir / "PROGRESS.md").read_text())
+        self.assertIn("## Published", (r.wt / ".autopilot" / "demo" / "PROGRESS.md").read_text())
+        self.assertEqual(sh(self.repo, "git", "status", "--porcelain"), "")
+        self.assertIn("published: merged into `main`",
+                      run_cli("status", str(self.plan_dir / "tasks.json"), cwd=self.repo).stdout)
+
+        # cleaned up: the report stops suggesting it; work added later is flagged as not published
+        sh(self.repo, "git", "worktree", "remove", str(r.wt))
+        sh(self.repo, "git", "branch", "-d", "autopilot/demo")
+        r2 = self.runner()
+        r2.write_report()
+        self.assertNotIn("git worktree remove", self.report())
+        plan = json.loads((self.plan_dir / "tasks.json").read_text())
+        plan["tasks"].append({"id": "T99", "title": "more", "instructions": "x"})
+        (self.plan_dir / "tasks.json").write_text(json.dumps(plan))
+        r3 = self.runner()
+        r3.write_report()
+        self.assertIn("work added since then is NOT published yet", self.report())
+
+    def test_records_an_open_pr_then_its_squash_merge(self):
+        r = self.finish()
+        self.assertNotEqual(self.mark("--into", "main", "--method", "pr").returncode, 0)   # needs --pr
+        url = "https://github.com/o/r/pull/7"
+        res = self.mark("--into", "main", "--method", "pr", "--pr", url)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("pull request opened against `main`, not merged yet", self.report())
+        self.assertIn("run `/autopilot-publish` again", self.report())
+        sh(self.repo, "git", "merge", "-q", "--squash", "autopilot/demo")
+        sh(self.repo, "git", "commit", "-q", "-m", "squashed")
+        res = self.mark("--into", "main", "--method", "squash", "--pr", url)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        st = self.state()
+        self.assertEqual(st["published"]["method"], "squash")
+        self.assertEqual(st["earlier_publications"][0]["method"], "pr")
+        self.assertIn(f"squash-merged into `main` as {st['published']['commit']} via {url}", self.report())
+        self.assertIn("git branch -D autopilot/demo", self.report())
+        self.assertTrue(r.wt.exists())
+
+    def test_force_records_what_was_skipped(self):
+        self.finish(final_ok=False)
+        sh(self.repo, "git", "merge", "-q", "--no-ff", "autopilot/demo", "-m", "m")
+        res = self.mark("--into", "main", "--force")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("final verification failed", self.state()["published"]["forced"][0])
+        self.assertIn("(recorded with --force)", self.report())
+
+
 class Skills(unittest.TestCase):
     """Every skill in skills/ is installable: frontmatter with a matching name and a description."""
 
     def test_skills_have_frontmatter(self):
         dirs = sorted(p for p in (ROOT / "skills").iterdir() if p.is_dir())
-        self.assertEqual([p.name for p in dirs], ["autopilot-explain", "autopilot-plan", "autopilot-revise"])
+        self.assertEqual([p.name for p in dirs], ["autopilot-explain", "autopilot-plan", "autopilot-publish", "autopilot-revise"])
         for d in dirs:
             text = (d / "SKILL.md").read_text()
             self.assertTrue(text.startswith("---\n"), d.name)
@@ -314,7 +429,7 @@ class Skills(unittest.TestCase):
             r = subprocess.run(["bash", str(ROOT / "install.sh")], env=env, capture_output=True, text=True,
                                timeout=60)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            for name in ("autopilot-plan", "autopilot-revise", "autopilot-explain"):
+            for name in ("autopilot-plan", "autopilot-revise", "autopilot-explain", "autopilot-publish"):
                 self.assertTrue((Path(tmp) / "cfg" / "skills" / name / "SKILL.md").exists(), name)
 
 

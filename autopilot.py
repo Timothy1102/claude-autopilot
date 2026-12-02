@@ -15,6 +15,8 @@ Usage:
                                   [--force-clean] [--no-hold] [--claude-bin claude]
   autopilot herdr    <tasks.json> [same options as run]   # start the run in a new herdr workspace
   autopilot status   <tasks.json>
+  autopilot mark-published <tasks.json> --into main [--method merge|ff|squash|rebase|pr]
+                                  [--commit SHA] [--pr URL]   # record a publish (used by /autopilot-publish)
 
 Inside a herdr pane (HERDR_ENV=1) the run reports its state to the herdr sidebar
 (working / blocked / done), registers a resume command so herdr restarts it after
@@ -794,6 +796,22 @@ def plan_drift(plan, state) -> list:
             notes.append(f"{tid} is done, but its instructions / acceptance / verify changed since. Done tasks "
                          "are never run again, so the edit has no effect: add a follow-up task for the change")
     return notes
+
+
+PUBLISH_METHODS = ("merge", "ff", "squash", "rebase", "pr")
+
+
+def describe_publication(rec) -> str:
+    """One line for REPORT.md / status: how and where the finished branch was published."""
+    into, commit, pr = rec.get("into", "?"), rec.get("commit", "?"), rec.get("pr")
+    text = {"merge": f"merged into `{into}` ({commit})",
+            "ff": f"fast-forwarded `{into}` to {commit}",
+            "squash": f"squash-merged into `{into}` as {commit}",
+            "rebase": f"rebased onto `{into}` (now at {commit})",
+            "pr": f"pull request opened against `{into}`, not merged yet: {pr}"}.get(rec.get("method"), "?")
+    if pr and rec.get("method") != "pr":
+        text += f" via {pr}"
+    return f"{text} on {rec.get('at', '?')}" + (" (recorded with --force)" if rec.get("forced") else "")
 
 
 def _family(model):
@@ -1851,6 +1869,82 @@ class Runner:
             run(self.args.notify_cmd, self.repo, check=False, shell=True, input_text=summary)
         self.finish_in_herdr(summary)
 
+    # ---- publishing
+    def _commit_of(self, ref):
+        r = run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], self.repo, check=False)
+        return r.stdout.strip() if r.returncode == 0 else None
+
+    def publish_problems(self):
+        """Why the finished branch is not ready to be published (an empty list when it is)."""
+        out = []
+        not_done = [f"{tid} ({s['status']})" for tid, s in self.state["tasks"].items() if s["status"] != "done"]
+        if not_done:
+            out.append("tasks not done: " + ", ".join(not_done))
+        fv = self.state.get("final_verify")
+        if self.final_commands():
+            head = self._commit_of(self.branch)
+            if not fv:
+                out.append(f"the final verification has not run; `autopilot run {self.tasks_path}` runs it")
+            elif not fv["ok"]:
+                out.append(f"the final verification failed at {fv['commit']}")
+            elif head and self._commit_of(fv["commit"]) != head:
+                out.append(f"the final verification passed at {fv['commit']}, but {self.branch} has moved to "
+                           f"{head[:12]} since; `autopilot run {self.tasks_path}` runs it again")
+        out += ["plan changed: " + w for w in plan_drift(self.plan, self.state)]
+        return out
+
+    def mark_published(self, a):
+        """Record that the finished branch was merged into `a.into` (or opened as a PR against it):
+        state.json gets `published`, PROGRESS.md an entry, and REPORT.md shows it from now on."""
+        problems = self.publish_problems()
+        if problems and not a.force:
+            raise SystemExit("Not ready to publish:\n  " + "\n  ".join(problems)
+                             + "\nFix that first, or pass --force to record it anyway.")
+        into = a.into or self.plan.get("base_branch")
+        if not into:
+            raise SystemExit("--into is required: tasks.json has no base_branch")
+        if a.method == "pr" and not a.pr:
+            raise SystemExit("--method pr needs --pr <url>")
+        head = self._commit_of(self.branch)
+        rec = {"at": ts(), "method": a.method, "into": into,
+               "tasks": [t["id"] for t in self.plan["tasks"] if self.state["tasks"][t["id"]]["status"] == "done"]}
+        if head:
+            rec["branch_head"] = head[:12]
+        if a.pr:
+            rec["pr"] = a.pr
+        if a.method != "pr":
+            tip = self._commit_of(into)
+            if not tip:
+                raise SystemExit(f"branch {into} not found")
+            commit = self._commit_of(a.commit) if a.commit else tip
+            if not commit:
+                raise SystemExit(f"commit {a.commit} not found")
+            if a.method in ("merge", "ff") and head and not a.force and \
+                    run(["git", "merge-base", "--is-ancestor", head, tip], self.repo, check=False).returncode != 0:
+                raise SystemExit(f"{self.branch} ({head[:12]}) is not merged into {into}. Merge it first, "
+                                 "or pass the method you used (--method squash / rebase).")
+            rec["commit"] = commit[:12]
+        if problems:
+            rec["forced"] = problems
+        if self.state.get("published"):
+            self.state.setdefault("earlier_publications", []).append(self.state["published"])
+        self.state["published"] = rec
+
+        # Bring back what workers wrote in the worktree's plan directory first: removing the worktree
+        # deletes it (it is git-ignored). Then log the publication in both copies of PROGRESS.md.
+        self.wt_plan = self.wt / self.rel
+        if self.wt_plan.is_dir():
+            self.mirror_plan_back()
+        entry = (f"\n## Published — {rec['at']}\n- {describe_publication(rec)}\n"
+                 f"- Tasks: {', '.join(rec['tasks']) or '-'}\n")
+        for d in (self.plan_dir, self.wt_plan):
+            if d.is_dir():
+                p = d / "PROGRESS.md"
+                with p.open("a", encoding="utf-8") as f:
+                    f.write(("" if p.stat().st_size else PLAN_LOGS["PROGRESS.md"]) + entry)
+        self.save()
+        print(f"Recorded: {describe_publication(rec)}\nReport: {self.run_dir / 'REPORT.md'}")
+
     # ---- herdr
     def resume_argv(self):
         """Command herdr re-runs in this pane after a herdr server restart (no apostrophes allowed)."""
@@ -1935,11 +2029,16 @@ class Runner:
                       if self.state["tasks"][t["id"]]["status"] == "done"]
         todo_tasks = [t["id"] for t in self.plan["tasks"]
                       if self.state["tasks"][t["id"]]["status"] != "done"]
+        pub = self.state.get("published")
+        # Published and nothing done since: tasks added and run after publishing are not published yet.
+        pub_current = bool(pub) and not todo_tasks and set(pub.get("tasks", [])) == set(done_tasks)
         lines = [f"# Autopilot report — {self.pid}", "",
                  f"- Updated: {ts()}", f"- Progress: {n_done}/{len(self.plan['tasks'])} tasks done",
                  f"- Tasks done: {', '.join(done_tasks) or '-'}",
                  f"- Tasks NOT done: {', '.join(todo_tasks) or '-'}",
                  f"- Final verification: {self._final_line()}",
+                 *([f"- Published: {describe_publication(pub)}"
+                    + ("" if pub_current else "; work added since then is NOT published yet")] if pub else []),
                  *([f"- Stopped early: {self.state['stop_reason']}"] if self.state.get("stop_reason") else []),
                  *(["- Removed from the plan (cost still counted): "
                     + ", ".join(f"{k} ({v['status']})" for k, v in self.state["removed_tasks"].items())]
@@ -1990,12 +2089,23 @@ class Runner:
                       "timeouts; a real race condition looks the same, so check any that repeat.", ""]
             for f in flaky[-20:]:
                 lines.append(f"- {f['at']} · {f['where']} · `{f['cmd']}`")
-        lines += ["", "## Next steps",
-                  f"- Review: `git log --oneline {self.branch}` and `git diff <base>...{self.branch}`",
-                  "- Answer questions by editing SPEC.md / tasks.json in your main checkout, then "
-                  f"`autopilot run {self.tasks_path} --retry-failed`",
-                  f"- When happy: merge or open a PR from `{self.branch}`; remove the worktree with "
-                  f"`git worktree remove {self.wt}`"]
+        lines += ["", "## Next steps"]
+        if pub_current and pub["method"] == "pr":
+            lines += [f"- Get the pull request reviewed and merged: {pub['pr']}",
+                      "- Then run `/autopilot-publish` again to record the merge and clean up"]
+        elif pub_current:
+            lines.append("- Nothing left: the plan is published.")
+            if self.wt.exists():
+                lines.append(f"- Remove the worktree: `git worktree remove {self.wt}`")
+            if self._commit_of(self.branch):
+                lines.append(f"- Delete the branch: `git branch {'-d' if pub['method'] in ('merge', 'ff') else '-D'} "
+                             f"{self.branch}`")
+        else:
+            lines += [f"- Review: `git log --oneline {self.branch}` and `git diff <base>...{self.branch}`",
+                      "- Ask about anything with `/autopilot-explain`; change the plan, answer questions or fix "
+                      f"failed tasks with `/autopilot-revise`, then `autopilot run {self.tasks_path} --retry-failed`",
+                      f"- When every task is done and the final verification passed: `/autopilot-publish` merges "
+                      f"`{self.branch}` (or opens a PR), records it here and cleans up the worktree"]
         (self.run_dir / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -2078,6 +2188,16 @@ def main():
     s = sub.add_parser("status")
     s.add_argument("tasks")
     s.add_argument("--sessions", action="store_true", help="list every session (attempt) with time, cost and session id")
+    m = sub.add_parser("mark-published", help="record that the finished branch was merged, or opened as a PR "
+                                              "(used by /autopilot-publish); does no git work itself")
+    m.add_argument("tasks")
+    m.add_argument("--into", help="branch the work landed on, or the PR's base (default: base_branch)")
+    m.add_argument("--method", choices=PUBLISH_METHODS, default="merge",
+                   help="merge (merge commit), ff (fast-forward), squash, rebase, or pr (opened, not merged yet)")
+    m.add_argument("--commit", help="commit on --into that contains the work (default: the tip of --into)")
+    m.add_argument("--pr", help="pull request URL")
+    m.add_argument("--force", action="store_true",
+                   help="record it although tasks are not done or the final verification did not pass")
     args = ap.parse_args()
 
     tasks_path = Path(args.tasks).resolve()
@@ -2120,6 +2240,13 @@ def main():
             print(f"{tid:<8} {s['status']:<8} attempts={s['attempts']} time={fmt_dur(t * 60)} ${s['cost_usd']:.2f}")
         print(f"total ${st['total_cost_usd']:.2f}, run time {fmt_dur(st.get('elapsed_seconds', 0))}"
               f" (started {st.get('first_started_at', '-')})")
+        if st.get("published"):
+            print("published: " + describe_publication(st["published"]))
+        return
+    if args.cmd == "mark-published":
+        # dry_run: no log file, no claude accounts to resolve, no herdr; only state.json and the report change
+        opts = argparse.Namespace(dry_run=True, retry_failed=False, force_clean=False, claude_bin="claude")
+        Runner(tasks_path, opts).mark_published(args)
         return
     if args.cmd == "herdr":
         launch_in_herdr(args, tasks_path)
