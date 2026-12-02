@@ -2103,8 +2103,13 @@ class Runner:
         else:
             lines += [f"- Review: `git log --oneline {self.branch}` and `git diff <base>...{self.branch}`",
                       "- Ask about anything with `/autopilot-explain`; change the plan, answer questions or fix "
-                      f"failed tasks with `/autopilot-revise`, then `autopilot run {self.tasks_path} --retry-failed`",
-                      f"- When every task is done and the final verification passed: `/autopilot-publish` merges "
+                      f"failed tasks with `/autopilot-revise`, then `autopilot run {self.tasks_path} --retry-failed`"]
+            reviews = sorted(p.name for p in self.plan_dir.glob("REVIEW*.md") if p.name != "REVIEW-FIXES.md")
+            if reviews:
+                lines.append(f"- Work through the reviewer's findings in {', '.join(reviews)} with "
+                             "`/autopilot-fix-review`: it checks each one, fixes the confirmed ones on the branch "
+                             "and logs the outcome in REVIEW-FIXES.md")
+            lines += [f"- When every task is done and the final verification passed: `/autopilot-publish` merges "
                       f"`{self.branch}` (or opens a PR), records it here and cleans up the worktree"]
         (self.run_dir / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 

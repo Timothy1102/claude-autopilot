@@ -399,6 +399,20 @@ class Publish(PlanRepo, unittest.TestCase):
         self.assertIn("git branch -D autopilot/demo", self.report())
         self.assertTrue(r.wt.exists())
 
+    def test_report_points_to_fix_review_when_a_review_exists(self):
+        r = self.finish()
+        self.assertNotIn("/autopilot-fix-review", self.report())
+        (r.wt / ".autopilot" / "demo" / "REVIEW.md").write_text("F1 bug\n")
+        (self.plan_dir / "REVIEW-FIXES.md").write_text("# Review fixes\n")
+        r.mirror_plan_back()
+        r.write_report()
+        report = self.report()
+        self.assertIn("findings in REVIEW.md with `/autopilot-fix-review`", report)
+        self.assertNotIn("REVIEW-FIXES.md, ", report)
+        sh(self.repo, "git", "merge", "-q", "--no-ff", "autopilot/demo", "-m", "m")
+        self.assertEqual(self.mark("--into", "main").returncode, 0)
+        self.assertNotIn("/autopilot-fix-review", self.report())   # published: nothing left to fix here
+
     def test_force_records_what_was_skipped(self):
         self.finish(final_ok=False)
         sh(self.repo, "git", "merge", "-q", "--no-ff", "autopilot/demo", "-m", "m")
@@ -413,7 +427,8 @@ class Skills(unittest.TestCase):
 
     def test_skills_have_frontmatter(self):
         dirs = sorted(p for p in (ROOT / "skills").iterdir() if p.is_dir())
-        self.assertEqual([p.name for p in dirs], ["autopilot-explain", "autopilot-plan", "autopilot-publish", "autopilot-revise"])
+        self.assertEqual([p.name for p in dirs], ["autopilot-explain", "autopilot-fix-review", "autopilot-plan", "autopilot-publish",
+                          "autopilot-revise"])
         for d in dirs:
             text = (d / "SKILL.md").read_text()
             self.assertTrue(text.startswith("---\n"), d.name)
@@ -429,7 +444,8 @@ class Skills(unittest.TestCase):
             r = subprocess.run(["bash", str(ROOT / "install.sh")], env=env, capture_output=True, text=True,
                                timeout=60)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            for name in ("autopilot-plan", "autopilot-revise", "autopilot-explain", "autopilot-publish"):
+            for name in ("autopilot-plan", "autopilot-revise", "autopilot-explain", "autopilot-publish",
+                         "autopilot-fix-review"):
                 self.assertTrue((Path(tmp) / "cfg" / "skills" / name / "SKILL.md").exists(), name)
 
 

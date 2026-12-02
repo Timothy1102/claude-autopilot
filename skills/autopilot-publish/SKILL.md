@@ -24,7 +24,7 @@ The run is over and the work sits on branch `autopilot/<plan-id>`, in the worktr
 3. **Read where it stands:**
    - `autopilot status .autopilot/<plan-id>/tasks.json`, and `run/state.json` for `final_verify` (`ok`, `commit`), `stop_reason`, `base_commit` and `published`.
    - `autopilot validate .autopilot/<plan-id>/tasks.json` for `plan changed:` warnings.
-   - `run/REPORT.md`, `DECISIONS.md` (decisions workers made on their own) and every `REVIEW*.md` (reviewer findings).
+   - `run/REPORT.md`, `DECISIONS.md` (decisions workers made on their own) every review file (`REVIEW.md`, `REVIEW-R<n>.md`: reviewer findings) and `REVIEW-FIXES.md` if present (what `/autopilot-fix-review` did with each finding).
    - `tasks.json` for `plan_id`, `base_branch` and the `defaults` verification commands. The SPEC.md Goal section for the merge message.
 4. **Already published?** If `published` exists:
    - `method: pr` (a PR was opened earlier): check it with `gh pr view <url> --json state,mergeCommit,mergedAt,baseRefName`. If it is merged, update the local target branch (Phase 3, step 2), then skip to Phase 5 and record the merge: `--pr <url> --commit <mergeCommit>`, with `--method merge` when `git merge-base --is-ancestor autopilot/<plan-id> <mergeCommit>` succeeds, and `--method squash` (or `rebase`) when the PR was squashed or rebased on the remote. If it is still open, say so and stop, unless the user wants to change how to publish.
@@ -44,7 +44,7 @@ The run is over and the work sits on branch `autopilot/<plan-id>`, in the worktr
    - tasks done, total cost (`total_cost_usd`) and run time;
    - `git log --oneline <target>..autopilot/<plan-id>` (the commits that will land) and `git diff --stat <target>...autopilot/<plan-id>`;
    - the final verification result and commit;
-   - **what the user is about to accept without having decided it**: the decisions in DECISIONS.md, and reviewer findings in REVIEW*.md that no later task addressed. List them briefly. Unresolved findings marked serious are a reason to stop and suggest `/autopilot-revise`.
+   - **what the user is about to accept without having decided it**: the decisions in DECISIONS.md, and reviewer findings that are still open: not addressed by a later task, and not marked `fixed`, `already-fixed` or `rejected` in REVIEW-FIXES.md (list `wontfix` ones as accepted by the user). List them briefly. Unresolved findings marked serious are a reason to stop and suggest `/autopilot-fix-review` (or `/autopilot-revise` for larger work).
 
 ## Phase 2: Choose how to publish
 

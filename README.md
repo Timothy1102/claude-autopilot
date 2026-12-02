@@ -66,7 +66,7 @@ git clone https://github.com/Timothy1102/claude-autopilot ~/.claude-autopilot
 ~/.claude-autopilot/install.sh
 ```
 
-This creates the `autopilot` command in `~/.local/bin` and installs the `/autopilot-plan`, `/autopilot-revise`, `/autopilot-explain` and `/autopilot-publish` skills into `~/.claude/skills/`. Make sure `~/.local/bin` is on your `PATH`. Verify with `autopilot --version`.
+This creates the `autopilot` command in `~/.local/bin` and installs the `/autopilot-plan`, `/autopilot-revise`, `/autopilot-explain`, `/autopilot-fix-review` and `/autopilot-publish` skills into `~/.claude/skills/`. Make sure `~/.local/bin` is on your `PATH`. Verify with `autopilot --version`.
 
 ### 1. Plan (you're present, ~20–60 minutes)
 
@@ -99,6 +99,7 @@ The script creates a dedicated git worktree at `../<repo>.autopilot-<plan-id>` o
 - Read `.autopilot/<plan-id>/run/REPORT.md`: status table, costs, and a "Needs you" section with open questions and last errors.
 - Review the work with `git log` and `git diff main...autopilot/<plan-id>`.
 - Ask about anything with `/autopilot-explain`, for example `/autopilot-explain why did T05 fail and why was T07 skipped?`. It reads the plan, state, logs and commits, and answers with evidence. It never changes anything.
+- If the plan ended with a review task, work through its findings in `REVIEW.md` with `/autopilot-fix-review` (see below).
 - If there are open questions or failed tasks, answer or fix them with `/autopilot-revise` (see below), then resume with the command it gives you, for example:
 
 ```bash
@@ -115,6 +116,17 @@ claude
 The skill checks that the plan is really finished (every task done, final verification passed at the branch's current commit, no unreviewed edits to the plan, a clean worktree) and lists what you're about to accept: the commits, the diff, decisions workers made on their own and open reviewer findings. You choose how to publish: a merge commit (the default; keeps one commit per task), a pull request, a squash or a fast-forward, and whether to push and clean up.
 
 If `main` moved during the run, it merges `main` into the branch in the worktree first and re-runs the final verification on the combination (`autopilot run` on a finished plan runs only the final gate, at no model cost). Then it merges or opens the PR, never force-pushes or skips hooks, and records the result with `autopilot mark-published`: `REPORT.md` gets a `Published:` line, `PROGRESS.md` an entry, and `autopilot status` shows it. Finally it removes the worktree and the branch if you asked for that. For a PR, run `/autopilot-publish` again once it's merged to record the merge and clean up.
+
+### Fix the review's findings
+
+Plans usually end with a read-only Opus review task that writes `.autopilot/<plan-id>/REVIEW.md`. Nothing acts on it automatically; fix it interactively:
+
+```bash
+claude --model claude-opus-5-5 --effort high
+> /autopilot-fix-review billing-v2
+```
+
+The skill splits the review into findings and checks each one against the code (reviewers can be wrong), then shows you a triage: fix now, needs your decision (a trade-off, or a fix that would contradict a spec decision), follow-up task (too big for a quick fix), already fixed, or rejected with evidence. After you approve, it fixes the confirmed findings in the worktree, one commit per fix (`<plan-id>(review): …`) with the plan's verify commands, re-runs the final verification (`autopilot run` on a finished plan, no model cost), and logs what happened to every finding in `REVIEW-FIXES.md`. `/autopilot-publish` reads that log to list the findings that are still open. Larger findings go to `/autopilot-revise` as follow-up tasks.
 
 ### Change the plan (any time)
 
@@ -221,6 +233,7 @@ prompts/reviewer.md          # rules for the reviewer
 skills/autopilot-plan/       # /autopilot-plan: the planning session
 skills/autopilot-revise/     # /autopilot-revise: change a plan that may be partly run, keeping done work
 skills/autopilot-explain/    # /autopilot-explain: read-only answers about a plan or the tool
+skills/autopilot-fix-review/ # /autopilot-fix-review: check, fix and log the final review's findings
 skills/autopilot-publish/    # /autopilot-publish: verify, merge or open a PR, record it, clean up
 examples/                    # sample plan (tasks.example.json) and spec
 docs/                        # configuration and herdr guides

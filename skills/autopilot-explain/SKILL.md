@@ -37,7 +37,7 @@ In that directory:
 
 The mental model, so you know where to look:
 
-- **Plan, run, review.** `/autopilot-plan` (interactive, strong model) writes `.autopilot/<plan-id>/SPEC.md` and `tasks.json`. `autopilot run` (or `autopilot herdr` for a detached run) executes them unattended. The human reads `run/REPORT.md` and the branch the next morning. `/autopilot-revise` changes a plan and keeps the done work. `/autopilot-publish` merges the finished branch (or opens a PR), records it with `autopilot mark-published` and cleans up.
+- **Plan, run, review.** `/autopilot-plan` (interactive, strong model) writes `.autopilot/<plan-id>/SPEC.md` and `tasks.json`. `autopilot run` (or `autopilot herdr` for a detached run) executes them unattended. The human reads `run/REPORT.md` and the branch the next morning. `/autopilot-revise` changes a plan and keeps the done work. `/autopilot-fix-review` checks the final review's findings, fixes the confirmed ones on the branch (commits titled `<plan-id>(review): …`) and logs each outcome in `REVIEW-FIXES.md`. `/autopilot-publish` merges the finished branch (or opens a PR), records it with `autopilot mark-published` and cleans up.
 - **One task is one fresh `claude -p` session** with its own model and effort, in a dedicated worktree `../<repo>.autopilot-<plan-id>` on branch `autopilot/<plan-id>`. Workers cannot ask questions. They decide, log the decision in DECISIONS.md, or return `blocked` with a question.
 - **The orchestrator owns the gate.** After a worker reports done, the script runs the verify commands (the fast tier on every task, the full tier at checkpoints, the final gate at the end). Tasks with `review: true` also get a read-only reviewer session. Only then does the script commit, one commit per task: `<plan-id>(<task-id>): <title>`.
 - **When a check fails,** the error first goes back to the same session for fix-up rounds (`fixups`). If those fail, the tree is reset and the next attempt escalates the model (Haiku → Sonnet → Opus, effort at least high), then the effort, or follows `escalate_to`. After `max_attempts` the task is `failed`, and tasks that depend on it are `skipped`.
@@ -59,7 +59,8 @@ Where each kind of fact lives (paths relative to `.autopilot/<plan-id>/` unless 
 | `run/logs/<task>-a<n>.diff` | The full diff of a rejected attempt |
 | `run/worker-rules.md` | The exact system prompt workers got (worker rules plus the inlined spec), when the spec was small enough to inline |
 | `run/revisions/R<n>/` | The plan as it was before revision n |
-| `PROGRESS.md`, `DECISIONS.md`, `REVIEW*.md` | What each done task did and passed on; decisions workers made on their own; reviewer findings |
+| `PROGRESS.md`, `DECISIONS.md`, `REVIEW.md` / `REVIEW-R<n>.md` | What each done task did and passed on; decisions workers made on their own; reviewer findings |
+| `REVIEW-FIXES.md` | What `/autopilot-fix-review` did with each finding (fixed with commit, wontfix, follow-up, rejected with evidence) and the final verification after the fixes |
 | The branch and worktree | `git log --oneline <base>..autopilot/<plan-id>`, and `git show <commit>` for what a task actually changed |
 
 `autopilot status .autopilot/<plan-id>/tasks.json --sessions` lists every session with its model, effort, time, cost and outcome. `autopilot run … --dry-run` lists the tasks in run order, with each task's status, its first-attempt and retry model, and its verify tier. To tell whether a run is active now, run `ps -axo pid=,command= | grep -E '[a]utopilot(\.py)? (run|herdr) '`. A task left in status `running` with no such process means the run was killed; the next run gives that attempt back.
