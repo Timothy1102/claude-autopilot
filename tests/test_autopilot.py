@@ -439,10 +439,10 @@ class Clean(PlanRepo, unittest.TestCase):
 
     finish = Publish.finish
 
-    def clean(self, *args):
+    def clean(self, *args, cwd=None):
         env = {**os.environ, "HERDR_BIN_PATH": "/nonexistent/herdr"}   # never touch a real herdr server
-        return subprocess.run([sys.executable, str(SCRIPT), "clean", str(self.plan_dir / "tasks.json"), *args],
-                              cwd=self.repo, capture_output=True, text=True, timeout=60, env=env,
+        return subprocess.run([sys.executable, str(SCRIPT), "clean", "demo", *args],
+                              cwd=cwd or self.repo, capture_output=True, text=True, timeout=60, env=env,
                               stdin=subprocess.DEVNULL)
 
     def has_branch(self):
@@ -528,6 +528,27 @@ class Clean(PlanRepo, unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("and loses (--force)", res.stdout)
         self.assertFalse(r.wt.exists() or self.has_branch() or self.plan_dir.exists())
+
+    def test_finds_the_plan_by_id_or_path(self):
+        sub = self.repo / "src"
+        sub.mkdir()
+        self.assertEqual(autopilot.find_plan("demo", sub), self.plan_dir / "tasks.json")
+        self.assertEqual(autopilot.find_plan(str(self.plan_dir)), self.plan_dir / "tasks.json")
+        self.assertEqual(autopilot.find_plan(str(self.plan_dir / "tasks.json")), self.plan_dir / "tasks.json")
+        renamed = self.repo / ".autopilot" / "renamed"
+        self.plan_dir.rename(renamed)
+        self.assertEqual(autopilot.find_plan("demo", sub), renamed / "tasks.json")   # by plan_id inside
+        with self.assertRaises(SystemExit) as e:
+            autopilot.find_plan("nope", sub)
+        self.assertIn("no plan 'nope'", str(e.exception))
+        self.assertIn("plans: renamed", str(e.exception))
+
+    def test_by_path_from_anywhere(self):
+        env = {**os.environ, "HERDR_BIN_PATH": "/nonexistent/herdr"}
+        res = subprocess.run([sys.executable, str(SCRIPT), "clean", str(self.plan_dir / "tasks.json"), "--yes"],
+                             cwd=self.tmp.name, capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(self.plan_dir.exists())
 
     def test_plan_that_never_ran(self):
         res = self.clean("--yes")

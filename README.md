@@ -117,7 +117,7 @@ The skill checks that the plan is really finished (every task done, final verifi
 
 If `main` moved during the run, it merges `main` into the branch in the worktree first and re-runs the final verification on the combination (`autopilot run` on a finished plan runs only the final gate, at no model cost). Then it merges or opens the PR, never force-pushes or skips hooks, and records the result with `autopilot mark-published`: `REPORT.md` gets a `Published:` line, `PROGRESS.md` an entry, and `autopilot status` shows it. Finally it removes the worktree and the branch if you asked for that. For a PR, run `/autopilot-publish` again once it's merged to record the merge and clean up.
 
-When you no longer need the plan at all, `autopilot clean .autopilot/billing-v2/tasks.json` removes everything it left behind: the herdr workspace, the worktree, the branch and the plan directory (see [Commands](#commands)). It refuses if that would lose work that isn't on another branch.
+When you no longer need the plan at all, `autopilot clean billing-v2` removes everything it left behind: the herdr workspace, the worktree, the branch and the plan directory (see [Commands](#commands)). It refuses if that would lose work that isn't on another branch.
 
 ### Fix the review's findings
 
@@ -180,11 +180,11 @@ autopilot herdr    <tasks.json>     # start the run in a new herdr workspace and
 autopilot status   <tasks.json>     # show task states (add --sessions for per-session detail)
 autopilot mark-published <tasks.json> --into main [--method merge|ff|squash|rebase|pr] [--commit SHA] [--pr URL]
                                     # record that the finished branch was published (used by /autopilot-publish)
-autopilot clean    <tasks.json> [--keep-plan] [--yes] [--force]
+autopilot clean    <plan-id>    [--keep-plan] [--yes] [--force]
                                     # delete the plan's herdr workspace, worktree, branch and .autopilot/<plan-id>/
 ```
 
-`autopilot clean` lists what it will remove and asks before deleting (`--yes` skips the question). It refuses while a run of the plan is active, and it refuses to lose work: the branch must have no commits that are on no other branch (merged, pushed, or never moved past its base) or have been published by squash / rebase and not moved since, and the worktree must have no uncommitted changes. `--force` deletes anyway. `--keep-plan` keeps `.autopilot/<plan-id>/` as the record of the plan, its run and costs, and copies the worktree's plan logs back first. The plan directory is not in git, so deleting it cannot be undone.
+`autopilot clean` takes the plan id (it looks in `.autopilot/` of the repo you're in; a path to a `tasks.json` works too). It lists what it will remove and asks before deleting (`--yes` skips the question). It refuses while a run of the plan is active, and it refuses to lose work: the branch must have no commits that are on no other branch (merged, pushed, or never moved past its base) or have been published by squash / rebase and not moved since, and the worktree must have no uncommitted changes. `--force` deletes anyway. `--keep-plan` keeps `.autopilot/<plan-id>/` as the record of the plan, its run and costs, and copies the worktree's plan logs back first. The plan directory is not in git, so deleting it cannot be undone.
 
 Options for `run` / `herdr`:
 

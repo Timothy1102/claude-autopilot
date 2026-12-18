@@ -17,7 +17,7 @@ Usage:
   autopilot status   <tasks.json>
   autopilot mark-published <tasks.json> --into main [--method merge|ff|squash|rebase|pr]
                                   [--commit SHA] [--pr URL]   # record a publish (used by /autopilot-publish)
-  autopilot clean    <tasks.json> [--keep-plan] [--yes] [--force]
+  autopilot clean    <plan-id>    [--keep-plan] [--yes] [--force]
                                   # delete the plan's herdr workspace, worktree, branch and plan directory
 
 Inside a herdr pane (HERDR_ENV=1) the run reports its state to the herdr sidebar
@@ -2344,7 +2344,7 @@ class Runner:
                 lines.append(f"- Delete the branch: `git branch {'-d' if pub['method'] in ('merge', 'ff') else '-D'} "
                              f"{self.branch}`")
             lines.append(f"- Or remove everything the plan left behind, this plan directory included: "
-                         f"`autopilot clean {self.tasks_path}` (`--keep-plan` keeps this directory)")
+                         f"`autopilot clean {self.pid}` (`--keep-plan` keeps this directory)")
         else:
             lines += [f"- Review: `git log --oneline {self.branch}` and `git diff <base>...{self.branch}`",
                       "- Ask about anything with `/autopilot-explain`; change the plan, answer questions or fix "
@@ -2436,6 +2436,34 @@ def herdr_workspaces(label) -> list:
     return [w for w in found if w.get("label") == label and w.get("workspace_id")]
 
 
+def find_plan(ref, cwd=None) -> Path:
+    """tasks.json for `ref`: a path to a tasks.json or to its directory, or a plan id, looked up as
+    .autopilot/<plan-id>/tasks.json in the repo that contains `cwd` (any .autopilot/*/tasks.json
+    whose plan_id matches, if the directory is named differently)."""
+    p = Path(ref).expanduser()
+    if p.is_file():
+        return p.resolve()
+    if (p / "tasks.json").is_file():
+        return (p / "tasks.json").resolve()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", ref):
+        raise SystemExit(f"{ref}: no such tasks.json")
+    try:
+        repo = Path(git(cwd or Path.cwd(), "rev-parse", "--show-toplevel"))
+    except RuntimeError:
+        raise SystemExit(f"{ref}: not a tasks.json, and not inside a git repo to look up a plan id in")
+    root = repo / PLAN_ROOT
+    if (root / ref / "tasks.json").is_file():
+        return (root / ref / "tasks.json").resolve()
+    for t in sorted(root.glob("*/tasks.json")):
+        try:
+            if json.loads(t.read_text(encoding="utf-8")).get("plan_id") == ref:
+                return t.resolve()
+        except (ValueError, OSError):
+            continue
+    have = sorted(t.parent.name for t in root.glob("*/tasks.json"))
+    raise SystemExit(f"no plan '{ref}' in {root}" + (f" (plans: {', '.join(have)})" if have else ""))
+
+
 def launch_in_herdr(args, tasks_path: Path):
     """Create a herdr workspace for this plan and start `autopilot run` in its root pane."""
     herdr = os.environ.get("HERDR_BIN_PATH") or shutil.which("herdr")
@@ -2495,7 +2523,7 @@ def main():
                    help="record it although tasks are not done or the final verification did not pass")
     c = sub.add_parser("clean", help="delete the plan's herdr workspace, worktree, branch and plan directory "
                                      "(refuses to lose work that is on no other branch)")
-    c.add_argument("tasks")
+    c.add_argument("tasks", metavar="plan", help="plan id (looked up in .autopilot/), or a path to its tasks.json")
     c.add_argument("--keep-plan", action="store_true",
                    help="keep .autopilot/<plan-id>/ (the record of the plan, its run and costs)")
     c.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
@@ -2503,7 +2531,7 @@ def main():
                    help="also delete unpublished commits and uncommitted changes in the worktree")
     args = ap.parse_args()
 
-    tasks_path = Path(args.tasks).resolve()
+    tasks_path = find_plan(args.tasks) if args.cmd == "clean" else Path(args.tasks).resolve()
     if args.cmd == "validate":
         plan, _, errors, warnings = load_plan(tasks_path)
         state_path = tasks_path.parent / "run" / "state.json"
