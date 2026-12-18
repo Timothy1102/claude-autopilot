@@ -184,6 +184,21 @@ def fmt_secs(seconds: float) -> str:
     return f"{seconds:.1f}s" if seconds < 60 else fmt_dur(seconds)
 
 
+def progress_line(counts: dict, total: int, cost: float, elapsed: float, ran: int, left: int) -> str:
+    """One-line plan progress, logged after each task: done/total, other states, spend, time, ETA.
+
+    ran = tasks run so far in this invocation, left = pending tasks still in scope; the ETA
+    extrapolates this invocation's average time per task."""
+    done = counts.get("done", 0)
+    pct = int(100 * done / total) if total else 100
+    others = ", ".join(f"{counts[k]} {k}" for k in ("failed", "blocked", "skipped", "pending") if counts.get(k))
+    line = f"📊 progress: {done}/{total} tasks done ({pct}%)" + (f" · {others}" if others else "")
+    line += f" · ${cost:.2f} spent · {fmt_dur(elapsed)} elapsed"
+    if ran and left:
+        line += f" · ~{fmt_dur(elapsed / ran * left)} left for {left} task{'s' if left != 1 else ''}"
+    return line
+
+
 def tail(text: str, n: int = 6000) -> str:
     text = text or ""
     return text if len(text) <= n else "…(truncated)…\n" + text[-n:]
@@ -1923,6 +1938,7 @@ class Runner:
         self.stopkey = StopKey(self.log)
         self.stopkey.start()
         atexit.register(self.stopkey.close)
+        run_started, ran = time.time(), 0
         try:
             while True:
                 if self.stopkey.requested:
@@ -1948,6 +1964,8 @@ class Runner:
                         self.log(f"total budget ${self.args.max_total_usd} reached; stopping")
                         raise StopIteration
                     self.run_task(t)
+                    ran += 1
+                    self.log_progress(run_started, ran, only)
                     self.herdr_progress(f"{t['id']} {self.state['tasks'][t['id']]['status']}")
                     progressed = True
                     break
@@ -2096,6 +2114,12 @@ class Runner:
         for s in self.state["tasks"].values():
             c[s["status"]] = c.get(s["status"], 0) + 1
         return c
+
+    def log_progress(self, run_started, ran, only=None):
+        left = sum(1 for tid, s in self.state["tasks"].items()
+                   if s["status"] == "pending" and (not only or tid in only))
+        self.log(progress_line(self.counts(), len(self.plan["tasks"]), self.state["total_cost_usd"],
+                               time.time() - run_started, ran, left))
 
     def herdr_progress(self, message):
         if not self.herdr.enabled:

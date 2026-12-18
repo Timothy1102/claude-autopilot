@@ -32,6 +32,13 @@ class Helpers(unittest.TestCase):
         self.assertEqual(autopilot.fmt_dur(5 * 60), "5m")
         self.assertEqual(autopilot.fmt_dur(65 * 60), "1h05m")
 
+    def test_progress_line(self):
+        line = autopilot.progress_line({"done": 3, "failed": 1, "pending": 6}, 10, 4.5, 30 * 60, 4, 6)
+        self.assertEqual(line, "📊 progress: 3/10 tasks done (30%) · 1 failed, 6 pending · $4.50 spent"
+                               " · 30m elapsed · ~45m left for 6 tasks")
+        done = autopilot.progress_line({"done": 2}, 2, 1.0, 120, 2, 0)
+        self.assertEqual(done, "📊 progress: 2/2 tasks done (100%) · $1.00 spent · 2m elapsed")
+
     def test_fmt_secs(self):
         self.assertEqual(autopilot.fmt_secs(4.25), "4.2s")
         self.assertEqual(autopilot.fmt_secs(120), "2m")
