@@ -17,6 +17,8 @@ Usage:
   autopilot status   <tasks.json>
   autopilot mark-published <tasks.json> --into main [--method merge|ff|squash|rebase|pr]
                                   [--commit SHA] [--pr URL]   # record a publish (used by /autopilot-publish)
+  autopilot clean    <tasks.json> [--keep-plan] [--yes] [--force]
+                                  # delete the plan's herdr workspace, worktree, branch and plan directory
 
 Inside a herdr pane (HERDR_ENV=1) the run reports its state to the herdr sidebar
 (working / blocked / done), registers a resume command so herdr restarts it after
@@ -2090,6 +2092,96 @@ class Runner:
         self.save()
         print(f"Recorded: {describe_publication(rec)}\nReport: {self.run_dir / 'REPORT.md'}")
 
+    # ---- cleaning up
+    def _worktree_registered(self):
+        out = git(self.repo, "worktree", "list", "--porcelain")
+        wt = os.path.realpath(self.wt)
+        return any(os.path.realpath(line[9:]) == wt for line in out.splitlines() if line.startswith("worktree "))
+
+    def unsaved_work(self):
+        """Why removing the branch and worktree would lose work (an empty list when nothing would be lost).
+
+        The branch is safe to delete when every commit on it is on another branch too (merged, or never
+        moved past its base), or when it was published by squash / rebase and has not moved since."""
+        out = []
+        head = self._commit_of(self.branch)
+        pub = self.state.get("published") or {}
+        if head:
+            unique = int(git(self.repo, "rev-list", "--count", head, "--not",
+                             f"--exclude={self.branch}", "--branches", "--remotes"))
+            squashed = pub.get("method") in ("squash", "rebase") and pub.get("branch_head") \
+                and head.startswith(pub["branch_head"])
+            if unique and not squashed:
+                where = (f"a pull request was opened ({pub.get('pr')}) but its merge is not recorded: run "
+                         "/autopilot-publish once it is merged" if pub.get("method") == "pr"
+                         else "they were added after it was published" if pub
+                         else "the plan is not published: /autopilot-publish merges it or opens a PR")
+                out.append(f"{self.branch} has {unique} commit(s) that are on no other branch; {where}")
+        if self.wt.exists() and self._worktree_registered():
+            dirty = git(self.wt, "status", "--porcelain")
+            if dirty:
+                out.append(f"the worktree {self.wt} has uncommitted changes:\n    "
+                           + "\n    ".join(dirty.splitlines()[:10]))
+        return out
+
+    def clean(self, a):
+        """Remove everything the plan left behind: its herdr workspace, worktree, branch and, unless
+        --keep-plan, the plan directory itself. Refuses while a run is active, and (unless --force)
+        when that would lose work that is not on another branch."""
+        runs = active_runs(self.plan_dir)
+        if runs:
+            raise SystemExit("A run of this plan is still active; stop it first:\n  " + "\n  ".join(runs))
+        problems = self.unsaved_work()
+        if problems and not a.force:
+            raise SystemExit("Not removing it, that would lose work:\n  " + "\n  ".join(problems)
+                             + "\nPublish it first, or pass --force to delete it anyway.")
+        workspaces = herdr_workspaces(f"autopilot {self.pid}")
+        has_wt = self.wt.exists() or self._worktree_registered()
+        targets = ([f"herdr workspace '{w['label']}' ({w['workspace_id']})" for w in workspaces]
+                   + ([f"worktree {self.wt}"] if has_wt else [])
+                   + ([f"branch {self.branch}"] if self._commit_of(self.branch) else [])
+                   + ([] if a.keep_plan else [f"plan directory {self.plan_dir} (tasks, spec, logs, reviews, "
+                                               "run history and costs: not in git, cannot be undone)"]))
+        if not targets:
+            print(f"Nothing to clean up for plan {self.pid}.")
+            return
+        print(f"Plan {self.pid}: this removes\n  - " + "\n  - ".join(targets))
+        if problems:
+            print("  and loses (--force):\n  - " + "\n  - ".join(problems))
+        if not a.yes:
+            if not sys.stdin.isatty():
+                raise SystemExit("Pass --yes to confirm.")
+            if input("Delete these? [y/N] ").strip().lower() not in ("y", "yes"):
+                raise SystemExit("Nothing removed.")
+
+        here = os.environ.get("HERDR_PANE_ID", "") if os.environ.get("HERDR_ENV") == "1" else ""
+        for w in workspaces:
+            if here.startswith(w["workspace_id"] + ":"):
+                print(f"kept herdr workspace '{w['label']}': this command runs inside it; close it yourself")
+            elif herdr_call("workspace", "close", w["workspace_id"]) is not None:
+                print(f"closed herdr workspace '{w['label']}'")
+        if has_wt:
+            if a.keep_plan:
+                self.wt_plan = self.wt / self.rel
+                if self.wt_plan.is_dir():
+                    self.mirror_plan_back()     # what workers wrote there would go with the worktree
+            if self._worktree_registered():
+                git(self.repo, "worktree", "remove", *(["--force"] if a.force else []), str(self.wt))
+            elif self.wt.exists():
+                print(f"left {self.wt} alone: it exists but is not a worktree of this repo")
+            git(self.repo, "worktree", "prune")
+            print(f"removed worktree {self.wt}")
+        if self._commit_of(self.branch):
+            git(self.repo, "branch", "-D", self.branch)
+            print(f"deleted branch {self.branch}")
+        if a.keep_plan:
+            if self.run_dir.is_dir():
+                self.write_report()             # its next steps stop pointing at the worktree and branch
+            print(f"kept plan directory {self.plan_dir}")
+        else:
+            shutil.rmtree(self.plan_dir)
+            print(f"deleted plan directory {self.plan_dir}")
+
     # ---- herdr
     def resume_argv(self):
         """Command herdr re-runs in this pane after a herdr server restart (no apostrophes allowed)."""
@@ -2251,6 +2343,8 @@ class Runner:
             if self._commit_of(self.branch):
                 lines.append(f"- Delete the branch: `git branch {'-d' if pub['method'] in ('merge', 'ff') else '-D'} "
                              f"{self.branch}`")
+            lines.append(f"- Or remove everything the plan left behind, this plan directory included: "
+                         f"`autopilot clean {self.tasks_path}` (`--keep-plan` keeps this directory)")
         else:
             lines += [f"- Review: `git log --oneline {self.branch}` and `git diff <base>...{self.branch}`",
                       "- Ask about anything with `/autopilot-explain`; change the plan, answer questions or fix "
@@ -2295,6 +2389,51 @@ def passthrough(args):
     if args.claude_bin != "claude":
         out += ["--claude-bin", args.claude_bin]
     return out
+
+
+def _ps():
+    """`pid command` for every process, or "" when ps fails."""
+    try:
+        return subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def active_runs(plan_dir: Path) -> list:
+    """`autopilot run` / `autopilot herdr` processes of the plan in `plan_dir` (as "pid command" lines).
+    Only the program a process runs counts: a shell whose command line merely mentions it does not."""
+    out = []
+    for line in _ps().splitlines():
+        pid, _, cmd = line.strip().partition(" ")
+        argv = cmd.split()
+        if argv and Path(argv[0]).name.startswith("python"):
+            argv = [a for a in argv[1:] if not a.startswith("-")][:3]
+        if (pid.isdigit() and int(pid) != os.getpid() and len(argv) >= 3
+                and Path(argv[0]).name in ("autopilot", "autopilot.py") and argv[1] in ("run", "herdr")
+                and Path(argv[2]).name == "tasks.json" and Path(argv[2]).parent.name == plan_dir.name):
+            out.append(line.strip())
+    return out
+
+
+def herdr_call(*args):
+    """stdout of a herdr command, or None when herdr is missing, its server is down, or it fails."""
+    herdr = os.environ.get("HERDR_BIN_PATH") or shutil.which("herdr")
+    if not herdr:
+        return None
+    try:
+        p = subprocess.run([herdr, *args], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def herdr_workspaces(label) -> list:
+    """Open herdr workspaces named `label` (what `autopilot herdr` created for a plan)."""
+    try:
+        found = json.loads(herdr_call("workspace", "list") or "{}")["result"]["workspaces"]
+    except (ValueError, KeyError, TypeError):
+        return []
+    return [w for w in found if w.get("label") == label and w.get("workspace_id")]
 
 
 def launch_in_herdr(args, tasks_path: Path):
@@ -2354,6 +2493,14 @@ def main():
     m.add_argument("--pr", help="pull request URL")
     m.add_argument("--force", action="store_true",
                    help="record it although tasks are not done or the final verification did not pass")
+    c = sub.add_parser("clean", help="delete the plan's herdr workspace, worktree, branch and plan directory "
+                                     "(refuses to lose work that is on no other branch)")
+    c.add_argument("tasks")
+    c.add_argument("--keep-plan", action="store_true",
+                   help="keep .autopilot/<plan-id>/ (the record of the plan, its run and costs)")
+    c.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+    c.add_argument("--force", action="store_true",
+                   help="also delete unpublished commits and uncommitted changes in the worktree")
     args = ap.parse_args()
 
     tasks_path = Path(args.tasks).resolve()
@@ -2403,6 +2550,10 @@ def main():
         # dry_run: no log file, no claude accounts to resolve, no herdr; only state.json and the report change
         opts = argparse.Namespace(dry_run=True, retry_failed=False, force_clean=False, claude_bin="claude")
         Runner(tasks_path, opts).mark_published(args)
+        return
+    if args.cmd == "clean":
+        opts = argparse.Namespace(dry_run=True, retry_failed=False, force_clean=False, claude_bin="claude")
+        Runner(tasks_path, opts).clean(args)
         return
     if args.cmd == "herdr":
         launch_in_herdr(args, tasks_path)

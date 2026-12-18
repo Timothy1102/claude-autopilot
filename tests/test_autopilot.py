@@ -1,5 +1,7 @@
 """Smoke tests for the autopilot CLI. Standard library only: python3 -m unittest discover -s tests"""
+import contextlib
 import datetime as dt
+import io
 import importlib.util
 import json
 import os
@@ -430,6 +432,140 @@ class Publish(PlanRepo, unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("final verification failed", self.state()["published"]["forced"][0])
         self.assertIn("(recorded with --force)", self.report())
+
+
+class Clean(PlanRepo, unittest.TestCase):
+    """`autopilot clean` removes a plan's herdr workspace, worktree, branch and plan directory, without losing work."""
+
+    finish = Publish.finish
+
+    def clean(self, *args):
+        env = {**os.environ, "HERDR_BIN_PATH": "/nonexistent/herdr"}   # never touch a real herdr server
+        return subprocess.run([sys.executable, str(SCRIPT), "clean", str(self.plan_dir / "tasks.json"), *args],
+                              cwd=self.repo, capture_output=True, text=True, timeout=60, env=env,
+                              stdin=subprocess.DEVNULL)
+
+    def has_branch(self):
+        return bool(subprocess.run(["git", "rev-parse", "--verify", "--quiet", "autopilot/demo"],
+                                   cwd=self.repo, capture_output=True).stdout.strip())
+
+    def publish(self, r):
+        sh(self.repo, "git", "merge", "-q", "--no-ff", "autopilot/demo", "-m", "Merge autopilot/demo")
+        self.assertEqual(run_cli("mark-published", str(self.plan_dir / "tasks.json"), "--into", "main",
+                                 cwd=self.repo).returncode, 0)
+
+    def test_refuses_to_lose_unpublished_commits(self):
+        r = self.finish()
+        res = self.clean("--yes")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("commit(s) that are on no other branch; the plan is not published", res.stderr)
+        self.assertTrue(r.wt.exists() and self.has_branch() and self.plan_dir.exists())
+
+    def test_asks_for_confirmation(self):
+        r = self.finish()
+        self.publish(r)
+        res = self.clean()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(f"worktree {r.wt}", res.stdout)
+        self.assertIn("branch autopilot/demo", res.stdout)
+        self.assertIn("cannot be undone", res.stdout)
+        self.assertIn("Pass --yes", res.stderr)
+        self.assertTrue(r.wt.exists() and self.has_branch() and self.plan_dir.exists())
+
+    def test_removes_everything_once_published(self):
+        r = self.finish()
+        self.publish(r)
+        res = self.clean("--yes")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(r.wt.exists())
+        self.assertFalse(self.has_branch())
+        self.assertFalse(self.plan_dir.exists())
+        self.assertNotIn(str(r.wt), sh(self.repo, "git", "worktree", "list"))
+        self.assertIn("autopilot/demo", sh(self.repo, "git", "log", "--oneline", "-1", "main"))   # the work stays
+
+    def test_keep_plan_mirrors_back_and_updates_the_report(self):
+        r = self.finish()
+        self.publish(r)
+        (r.wt / ".autopilot" / "demo" / "DECISIONS.md").write_text("late decision\n")
+        res = self.clean("--yes", "--keep-plan")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(r.wt.exists() or self.has_branch())
+        self.assertEqual((self.plan_dir / "DECISIONS.md").read_text(), "late decision\n")
+        report = (self.plan_dir / "run" / "REPORT.md").read_text()
+        self.assertNotIn("git worktree remove", report)
+        self.assertNotIn("git branch -d", report)
+        self.assertIn("Nothing to clean up", self.clean("--yes", "--keep-plan").stdout)
+
+    def test_squash_is_safe_until_the_branch_moves(self):
+        r = self.finish()
+        sh(self.repo, "git", "merge", "-q", "--squash", "autopilot/demo")
+        sh(self.repo, "git", "commit", "-q", "-m", "squashed")
+        self.assertEqual(run_cli("mark-published", str(self.plan_dir / "tasks.json"), "--into", "main",
+                                 "--method", "squash", cwd=self.repo).returncode, 0)
+        sh(r.wt, "git", "commit", "-q", "--allow-empty", "-m", "after publishing")
+        res = self.clean("--yes", "--keep-plan")
+        self.assertIn("they were added after it was published", res.stderr)
+        sh(r.wt, "git", "reset", "-q", "--hard", "HEAD~1")
+        res = self.clean("--yes", "--keep-plan")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(self.has_branch())
+
+    def test_uncommitted_changes_need_force(self):
+        r = self.finish()
+        self.publish(r)
+        (r.wt / "app.txt").write_text("edited\n")
+        res = self.clean("--yes")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("uncommitted changes", res.stderr)
+        self.assertIn("app.txt", res.stderr)
+        res = self.clean("--yes", "--force")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(r.wt.exists() or self.has_branch() or self.plan_dir.exists())
+
+    def test_force_deletes_unpublished_work(self):
+        r = self.finish()
+        res = self.clean("--yes", "--force")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("and loses (--force)", res.stdout)
+        self.assertFalse(r.wt.exists() or self.has_branch() or self.plan_dir.exists())
+
+    def test_plan_that_never_ran(self):
+        res = self.clean("--yes")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("worktree", res.stdout)
+        self.assertFalse(self.plan_dir.exists())
+
+    def opts(self, **kw):
+        return autopilot.argparse.Namespace(**{"yes": True, "force": False, "keep_plan": False, **kw})
+
+    def test_refuses_while_a_run_is_active(self):
+        patch(self, "_ps", lambda: "4242 python3 /x/autopilot.py run .autopilot/demo/tasks.json --no-hold\n"
+                                   "4343 python3 /x/autopilot.py run .autopilot/other/tasks.json\n"
+                                   "4444 /bin/zsh -c autopilot run .autopilot/demo/tasks.json\n"
+                                   "4545 /Users/me/.local/bin/autopilot herdr /r/.autopilot/demo/tasks.json\n")
+        patch(self, "herdr_call", lambda *a: None)
+        with self.assertRaises(SystemExit) as e:
+            self.runner().clean(self.opts())
+        self.assertIn("4242", str(e.exception))
+        self.assertIn("4545", str(e.exception))
+        self.assertNotIn("4343", str(e.exception))   # another plan
+        self.assertNotIn("4444", str(e.exception))   # a shell that only mentions it
+        self.assertTrue(self.plan_dir.exists())
+
+    def test_closes_the_plans_herdr_workspace_but_not_the_one_it_runs_in(self):
+        listing = json.dumps({"result": {"workspaces": [
+            {"workspace_id": "w1", "label": "autopilot demo"}, {"workspace_id": "w2", "label": "autopilot other"},
+            {"workspace_id": "w3", "label": "autopilot demo"}]}})
+        calls = []
+        patch(self, "_ps", lambda: "")
+        patch(self, "herdr_call", lambda *a: calls.append(a) or (listing if a[1] == "list" else ""))
+        with mock.patch.dict(os.environ, {"HERDR_ENV": "1", "HERDR_PANE_ID": "w3:t1:p1"}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.runner().clean(self.opts())
+        self.assertIn(("workspace", "close", "w1"), calls)
+        self.assertNotIn(("workspace", "close", "w2"), calls)
+        self.assertNotIn(("workspace", "close", "w3"), calls)
+        self.assertIn("this command runs inside it", out.getvalue())
 
 
 class Skills(unittest.TestCase):
