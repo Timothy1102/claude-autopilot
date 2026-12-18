@@ -430,12 +430,40 @@ def expand_cmd(cmd, files):
     return cmd.replace(CHANGED_FILES, joined), None
 
 
+KILL_GRACE_S = 5   # seconds a stopped check gets to exit on SIGTERM before it is SIGKILLed
+
+
+def _signal_group(p, sig) -> bool:
+    """Send `sig` to the process group of `p` (the shell and everything it spawned); False if it is gone."""
+    try:
+        os.killpg(p.pid, sig)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _group_alive(p) -> bool:
+    p.poll()    # reaps the shell once it exits, so a zombie leader does not keep its group "alive"
+    return _signal_group(p, 0)
+
+
+def _kill_groups(procs, grace=None):
+    """Stop checks: SIGTERM to each group, then SIGKILL to whatever is still there after `grace` seconds.
+
+    SIGTERM comes first so programs can clean up after themselves. git deletes its `index.lock` on
+    SIGTERM but leaves it behind on SIGKILL, and a leftover lock makes every later `git add` fail."""
+    grace = KILL_GRACE_S if grace is None else grace
+    live = [p for p in procs if p.poll() is None and _signal_group(p, signal.SIGTERM)]
+    deadline = time.monotonic() + grace
+    while live and time.monotonic() < deadline:
+        time.sleep(0.05)
+        live = [p for p in live if _group_alive(p)]
+    for p in live:
+        _signal_group(p, signal.SIGKILL)
+
+
 def _kill_group(p):
-    if p.poll() is None:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)   # the shell and everything it spawned
-        except (ProcessLookupError, PermissionError):
-            pass
+    _kill_groups([p])
 
 
 def run_checks(cmds, cwd, timeout_s, parallel=True, fail_fast=True, max_parallel=0):
@@ -470,8 +498,11 @@ def run_checks(cmds, cwd, timeout_s, parallel=True, fail_fast=True, max_parallel
             _kill_group(p)
             out, _ = p.communicate()
             state = "timeout"
+        victims = []
         with lock:
-            if r["cancelled"] and state == "failed":
+            if r["cancelled"]:
+                # Stopped because another check failed. Whatever it exited with (a program may exit 0 on
+                # SIGTERM), it did not finish, so it never counts as a pass.
                 state = "cancelled"
             r.update(state=state, rc=p.returncode, out=out or "", secs=time.time() - t0)
             if fail_fast and state in ("failed", "timeout"):
@@ -479,14 +510,15 @@ def run_checks(cmds, cwd, timeout_s, parallel=True, fail_fast=True, max_parallel
                 for j, q in procs.items():
                     if j != i and results[j]["state"] == "running":
                         results[j]["cancelled"] = True
-                        _kill_group(q)
+                        victims.append(q)
+        _kill_groups(victims)   # outside the lock: the SIGTERM grace period must not hold up other checks
 
     def kill_all():
         # Ctrl+C: the checks run in their own sessions and never see the terminal's SIGINT.
         with lock:
             stop.set()
-            for q in procs.values():
-                _kill_group(q)
+            victims = list(procs.values())
+        _kill_groups(victims)
 
     width = min(len(cmds), 8, max_parallel if max_parallel and max_parallel > 0 else 8)
     if parallel and width > 1:
@@ -636,8 +668,102 @@ class Herdr:
                    "--seq", self._seq())
 
 
+GIT_INDEX_LOCK_IN_ERROR = re.compile(r"'([^'\n]*index\.lock)'")   # "Unable to create '…/index.lock': File exists"
+GIT_LOCK_WAIT_S = 15    # how long an index.lock in the way may take to go away before git() gives up
+GIT_LOCK_MIN_AGE_S = 2  # a younger lock is still being used: don't even look for its owner
+
+# Where module-level helpers report what they did; the Runner points it at its log.
+_note = print
+
+
+def set_note(fn):
+    global _note
+    _note = fn
+
+
+def _lsof(args):
+    """stdout of `lsof args` ("" when nothing matched), or None when lsof is missing or fails."""
+    try:
+        p = subprocess.run(["lsof", *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout if p.returncode in (0, 1) else None   # 1 = nothing matched
+
+
+def _checkout_of_index_lock(lock: Path):
+    """The working tree whose index `lock` guards, or None for a layout this does not know."""
+    admin = lock.parent
+    link = admin / "gitdir"             # a linked worktree's admin dir: points at <worktree>/.git
+    if link.is_file():
+        target = Path(link.read_text(encoding="utf-8").strip())
+        return Path(os.path.realpath(admin / target)).parent   # an absolute target replaces admin
+    if admin.name == ".git":
+        return Path(os.path.realpath(admin.parent))
+    return None
+
+
+def git_lock_abandoned(lock: Path) -> bool:
+    """True only when nothing can still own `lock`, an index.lock.
+
+    git keeps a lock file open while it holds it, except while `git commit` runs its hooks (the index
+    lock is closed then, but that git process still runs in the checkout). So: no process has the file
+    open AND no git process has its working directory in that checkout. Without lsof, or for a layout
+    this does not recognise, nothing is ever declared abandoned."""
+    top = _checkout_of_index_lock(lock) if lock.name == "index.lock" else None
+    if top is None:
+        return False
+    holders = _lsof(["-t", "--", str(lock)])
+    if holders is None or holders.strip():
+        return False
+    cwds = _lsof(["-a", "-c", "git", "-d", "cwd", "-Fn"])
+    if cwds is None:
+        return False
+    for line in cwds.splitlines():
+        if line.startswith("n"):
+            d = Path(os.path.realpath(line[1:]))
+            if d == top or top in d.parents:
+                return False
+    return True
+
+
+def clear_git_lock(lock: Path, wait_s=None) -> bool:
+    """A git command failed because `lock` exists. True when it is gone now and the command can be retried.
+
+    A lock owned by a live git goes away by itself within moments, so this waits up to `wait_s`. A lock
+    nothing owns any more (its git was SIGKILLed, ran out of memory, or the machine lost power) would
+    fail every git command in the checkout until someone deletes it, so it is deleted
+    (git_lock_abandoned says when that is certain)."""
+    wait_s = GIT_LOCK_WAIT_S if wait_s is None else wait_s
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            age = time.time() - lock.stat().st_mtime
+        except FileNotFoundError:
+            return True
+        if age >= GIT_LOCK_MIN_AGE_S and git_lock_abandoned(lock):
+            try:
+                lock.unlink()
+            except FileNotFoundError:
+                pass
+            _note(f"removed a stale git lock left behind by a git process that was killed: {lock}")
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
 def git(cwd, *args, check=True) -> str:
-    return run(["git", *args], cwd, check=check).stdout.strip()
+    cmd = ["git", *args]
+    p = run(cmd, cwd, check=False)
+    lock = GIT_INDEX_LOCK_IN_ERROR.search(p.stderr) if p.returncode != 0 else None
+    if lock and clear_git_lock(Path(cwd) / lock.group(1)):
+        p = run(cmd, cwd, check=False)
+        lock = GIT_INDEX_LOCK_IN_ERROR.search(p.stderr) if p.returncode != 0 else None
+    if check and p.returncode != 0:
+        hint = (f"\n{lock.group(1)} is still there. If no git command is running in that checkout, a git process "
+                "that was killed left it behind: delete it and rerun the same command.") if lock else ""
+        raise RuntimeError(f"command failed ({p.returncode}): {cmd}\n{p.stdout}\n{p.stderr}{hint}")
+    return p.stdout.strip()
 
 
 PLAN_ROOT = ".autopilot"
@@ -866,6 +992,7 @@ class Runner:
         self.pid = self.plan["plan_id"]
         self.run_dir = self.plan_dir / "run"
         self.log = Logger(None if args.dry_run else self.run_dir / "autopilot.log")
+        set_note(self.log)
         for w in warnings:
             self.log("warning: " + w)
         self.wt = self.repo.parent / f"{self.repo.name}.autopilot-{self.pid}"

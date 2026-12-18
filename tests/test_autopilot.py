@@ -2,12 +2,15 @@
 import datetime as dt
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "autopilot.py"
@@ -447,6 +450,114 @@ class Skills(unittest.TestCase):
             for name in ("autopilot-plan", "autopilot-revise", "autopilot-explain", "autopilot-publish",
                          "autopilot-fix-review"):
                 self.assertTrue((Path(tmp) / "cfg" / "skills" / name / "SKILL.md").exists(), name)
+
+
+def patch(test, name, value):
+    p = mock.patch.object(autopilot, name, value)
+    p.start()
+    test.addCleanup(p.stop)
+
+
+class StoppingChecks(unittest.TestCase):
+    """A stopped check gets SIGTERM before SIGKILL, so programs (git and its index.lock) can clean up."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.marker = self.tmp / "cleaned-up"
+        self.cleans_up = f"trap 'touch {self.marker}; exit 143' TERM; sleep 30 & wait $!"
+
+    def test_check_cancelled_by_a_failure_gets_sigterm(self):
+        results = autopilot.run_checks([self.cleans_up, "sleep 0.5; exit 1"], self.tmp, 60)
+        self.assertEqual([r["state"] for r in results], ["cancelled", "failed"])
+        self.assertTrue(self.marker.exists(), "the cancelled check never saw SIGTERM")
+
+    def test_check_that_times_out_gets_sigterm(self):
+        results = autopilot.run_checks([self.cleans_up], self.tmp, 1)
+        self.assertEqual(results[0]["state"], "timeout")
+        self.assertTrue(self.marker.exists(), "the timed-out check never saw SIGTERM")
+
+    def test_check_that_ignores_sigterm_is_killed_after_the_grace_period(self):
+        patch(self, "KILL_GRACE_S", 0.5)
+        t0 = time.time()
+        results = autopilot.run_checks(["trap '' TERM; sleep 30", "sleep 0.3; exit 1"], self.tmp, 60)
+        self.assertEqual([r["state"] for r in results], ["cancelled", "failed"])
+        self.assertLess(time.time() - t0, 10)
+
+    def test_cancelled_check_that_exits_0_on_sigterm_is_not_a_pass(self):
+        results = autopilot.run_checks(["trap 'exit 0' TERM; sleep 30 & wait $!", "sleep 0.5; exit 1"],
+                                       self.tmp, 60)
+        self.assertEqual([r["state"] for r in results], ["cancelled", "failed"])
+
+
+@unittest.skipUnless(shutil.which("lsof"), "needs lsof")
+class StaleGitLock(unittest.TestCase):
+    """An index.lock nothing owns any more is removed and the git command retried; a live one never is."""
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.repo = tmp / "repo"
+        self.repo.mkdir()
+        sh(self.repo, "git", "init", "-q", "-b", "main")
+        sh(self.repo, "git", "config", "user.email", "t@example.com")
+        sh(self.repo, "git", "config", "user.name", "t")
+        sh(self.repo, "git", "commit", "-q", "--allow-empty", "-m", "init")
+        (self.repo / "new.txt").write_text("x\n")
+        self.lock = self.repo / ".git" / "index.lock"
+        self.notes = []
+        patch(self, "GIT_LOCK_WAIT_S", 1)
+        patch(self, "_note", self.notes.append)
+
+    @staticmethod
+    def leave_stale_lock(lock):
+        lock.write_bytes(b"\0" * 64)   # a half-written index, as a SIGKILLed git leaves it
+        old = time.time() - 60
+        os.utime(lock, (old, old))
+
+    def test_abandoned_lock_is_removed_and_the_command_retried(self):
+        self.leave_stale_lock(self.lock)
+        autopilot.git(self.repo, "add", "-A")
+        self.assertFalse(self.lock.exists())
+        self.assertEqual(sh(self.repo, "git", "diff", "--cached", "--name-only"), "new.txt")
+        self.assertEqual(len(self.notes), 1)
+        self.assertIn("stale git lock", self.notes[0])
+
+    def test_lock_held_open_is_left_alone(self):
+        self.leave_stale_lock(self.lock)
+        with open(self.lock, "rb"):          # this process holds it open, as a live git would
+            with self.assertRaises(RuntimeError) as cm:
+                autopilot.git(self.repo, "add", "-A")
+        self.assertTrue(self.lock.exists())
+        self.assertIn("is still there", str(cm.exception))
+        self.assertEqual(self.notes, [])
+
+    def test_lock_of_a_checkout_with_git_running_in_it_is_left_alone(self):
+        self.leave_stale_lock(self.lock)
+
+        def lsof_with_git_in(cwd):
+            return lambda args: "" if "-t" in args else f"p123\nfcwd\nn{cwd}\n"
+
+        with mock.patch.object(autopilot, "_lsof", lsof_with_git_in(self.repo / "apps")):
+            self.assertFalse(autopilot.git_lock_abandoned(self.lock))   # e.g. `git commit` running hooks
+        with mock.patch.object(autopilot, "_lsof", lsof_with_git_in(self.repo.parent)):
+            self.assertTrue(autopilot.git_lock_abandoned(self.lock))    # another checkout's git
+
+    def test_without_lsof_nothing_is_removed(self):
+        self.leave_stale_lock(self.lock)
+        with mock.patch.object(autopilot, "_lsof", lambda args: None):
+            self.assertFalse(autopilot.git_lock_abandoned(self.lock))
+
+    def test_linked_worktree_lock(self):
+        wt = self.repo.parent / "wt"
+        sh(self.repo, "git", "worktree", "add", "-q", "-b", "side", str(wt))
+        lock = Path(sh(wt, "git", "rev-parse", "--absolute-git-dir")) / "index.lock"
+        self.assertEqual(autopilot._checkout_of_index_lock(lock), Path(os.path.realpath(wt)))
+        (wt / "new.txt").write_text("x\n")
+        self.leave_stale_lock(lock)
+        autopilot.git(wt, "add", "-A")
+        self.assertFalse(lock.exists())
+        self.assertEqual(sh(wt, "git", "diff", "--cached", "--name-only"), "new.txt")
 
 
 class Repo(unittest.TestCase):
