@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# git pull / git merge, including fast-forwards, which don't run post-commit.
+exec "$(dirname "$0")/post-commit"

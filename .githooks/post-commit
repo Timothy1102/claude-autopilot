@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Reinstall the autopilot command and skills from this checkout, so the machine always runs the
+# latest committed version. post-merge and post-rewrite call this too (pull, merge, rebase).
+# Enable once per clone: git config core.hooksPath .githooks
+root="$(git rev-parse --show-toplevel)" || exit 0
+# Skip linked worktrees (a Claude Code worktree session, an autopilot run on this repo): installing
+# from one would point the `autopilot` symlink into a directory that is deleted later.
+git_dir="$(cd "$(git rev-parse --git-dir)" && pwd -P)"
+common_dir="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+[ "$git_dir" = "$common_dir" ] || exit 0
+# A rebase runs post-commit for every commit it picks; install once, from post-rewrite at the end.
+[ -z "${AUTOPILOT_POST_REWRITE:-}" ] && [ -d "$(git rev-parse --git-path rebase-merge)" ] && exit 0
+if out="$("$root/install.sh" 2>&1)"; then
+  echo "autopilot: reinstalled from $(git rev-parse --short HEAD)"
+else
+  printf 'autopilot: install.sh failed, the installed version is stale:\n%s\n' "$out" >&2
+fi
+exit 0

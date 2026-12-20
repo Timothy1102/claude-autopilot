@@ -18,6 +18,14 @@ cd claude-autopilot
 
 No install step is needed; run the script in place. To try your checkout as the `autopilot` command, run `./install.sh` (it symlinks `autopilot.py`).
 
+To keep the installed command and skills at your latest commit, enable the repo's hooks once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+Every commit, merge, pull and rebase in this checkout then reruns `install.sh` and prints `autopilot: reinstalled from <commit>`. Commits in linked worktrees don't reinstall, so the `autopilot` symlink never points into a worktree that is deleted later.
+
 ## Checks
 
 Run these before opening a PR; CI runs the same ones.

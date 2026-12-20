@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# git rebase (and pull --rebase). An amend already ran post-commit.
+[ "$1" = amend ] && exit 0
+AUTOPILOT_POST_REWRITE=1 exec "$(dirname "$0")/post-commit"
