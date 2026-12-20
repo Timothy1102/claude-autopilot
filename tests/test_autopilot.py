@@ -654,6 +654,78 @@ class StoppingChecks(unittest.TestCase):
         self.assertEqual([r["state"] for r in results], ["cancelled", "failed"])
 
 
+class KeepAwake(unittest.TestCase):
+    """On macOS the run holds off idle sleep with caffeinate for as long as the process lives."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def fake_caffeinate(self):
+        argv_file = self.tmp / "argv"
+        exe = self.tmp / "caffeinate"
+        exe.write_text(f'#!/bin/sh\necho "$@" > {argv_file}\nexec sleep 30\n')
+        exe.chmod(0o755)
+        p = mock.patch.object(autopilot.sys, "platform", "darwin")
+        p.start()
+        self.addCleanup(p.stop)
+        patch_which = mock.patch.object(autopilot.shutil, "which", lambda name: str(exe))
+        patch_which.start()
+        self.addCleanup(patch_which.stop)
+        return argv_file
+
+    def test_does_nothing_off_macos(self):
+        with mock.patch.object(autopilot.sys, "platform", "linux"):
+            awake = autopilot.KeepAwake()
+            self.assertFalse(awake.start())
+            self.assertIsNone(awake.proc)
+            awake.stop()    # harmless
+
+    def test_caffeinate_watches_this_process_and_stops_with_the_run(self):
+        argv_file = self.fake_caffeinate()
+        awake = autopilot.KeepAwake()
+        self.assertTrue(awake.start())
+        proc = awake.proc
+        deadline = time.time() + 10
+        while not argv_file.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(argv_file.read_text().split(), ["-i", "-w", str(os.getpid())])
+        awake.stop()
+        self.assertIsNotNone(proc.poll(), "caffeinate still running after stop()")
+        self.assertIsNone(awake.proc)
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("caffeinate"), "needs macOS caffeinate")
+    def test_real_caffeinate_ends_when_the_run_is_killed(self):
+        child = subprocess.Popen(
+            [sys.executable, "-c",
+             "import importlib.util, sys, time\n"
+             f"spec = importlib.util.spec_from_file_location('autopilot', {str(SCRIPT)!r})\n"
+             "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+             "a = m.KeepAwake(); a.start(); print(a.proc.pid, flush=True); time.sleep(60)\n"],
+            stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.kill)
+        caff = int(child.stdout.readline())
+        child.kill()
+        child.wait()
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                os.kill(caff, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        os.kill(caff, 9)
+        self.fail("caffeinate outlived the killed run")
+
+    def test_allow_sleep_survives_herdr_launch_and_resume(self):
+        args = autopilot.argparse.Namespace(
+            retry_failed=False, force_clean=False, no_hold=False, allow_sleep=True, dry_run=False,
+            only=None, notify_cmd=None, max_total_usd=0.0, claude_bin="claude")
+        self.assertIn("--allow-sleep", autopilot.passthrough(args))
+        runner = mock.Mock(args=args, tasks_path=Path("/x/tasks.json"))
+        self.assertIn("--allow-sleep", autopilot.Runner.resume_argv(runner))
+
+
 @unittest.skipUnless(shutil.which("lsof"), "needs lsof")
 class StaleGitLock(unittest.TestCase):
     """An index.lock nothing owns any more is removed and the git command retried; a live one never is."""

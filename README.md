@@ -94,6 +94,8 @@ Run it inside `tmux`/`screen`, or use [herdr](docs/herdr.md) (`autopilot herdr â
 
 The script creates a dedicated git worktree at `../<repo>.autopilot-<plan-id>` on branch `autopilot/<plan-id>`. Every successful task becomes one commit, titled `<plan-id>(<task-id>): <task title>`. Press `q` to stop gracefully after the running task; Ctrl+C stops immediately. Either way, re-running the same command resumes.
 
+On macOS the run keeps the Mac awake until it ends (`caffeinate -i`), because a sleeping Mac pauses every task. The display can still turn off, but closing a MacBook's lid still puts it to sleep unless it runs in clamshell mode (power and an external display). `--allow-sleep` turns this off.
+
 ### 3. Review (next morning)
 
 - Read `.autopilot/<plan-id>/run/REPORT.md`: status table, costs, and a "Needs you" section with open questions and last errors.
@@ -197,6 +199,7 @@ Options for `run` / `herdr`:
 | `--notify-cmd "..."` | Shell command that receives a one-line summary on stdin when the run ends |
 | `--force-clean` | Discard uncommitted changes in the worktree |
 | `--no-hold` | Inside herdr, exit when done instead of waiting for Enter |
+| `--allow-sleep` | macOS: let the Mac sleep during the run. By default `caffeinate` keeps it awake until the run ends, since sleep pauses every task |
 | `--claude-bin CMD` (alias `--claude`) | `claude` command for the workers. Default `claude` (or `$AUTOPILOT_CLAUDE`). Accepts a binary path, a shell alias such as `claude-personal`, or `"CLAUDE_CONFIG_DIR=~/.claude-x claude"`. Comma-separate several accounts to switch to the next one when the current one hits its usage limit, instead of sleeping |
 
 ## Documentation

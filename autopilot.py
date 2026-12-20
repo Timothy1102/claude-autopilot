@@ -12,7 +12,7 @@ Usage:
   autopilot validate <tasks.json>
   autopilot run      <tasks.json> [--dry-run] [--retry-failed] [--only T03,T04]
                                   [--max-total-usd 40] [--notify-cmd "..."]
-                                  [--force-clean] [--no-hold] [--claude-bin claude]
+                                  [--force-clean] [--no-hold] [--allow-sleep] [--claude-bin claude]
   autopilot herdr    <tasks.json> [same options as run]   # start the run in a new herdr workspace
   autopilot status   <tasks.json>
   autopilot mark-published <tasks.json> --into main [--method merge|ff|squash|rebase|pr]
@@ -24,6 +24,9 @@ Inside a herdr pane (HERDR_ENV=1) the run reports its state to the herdr sidebar
 (working / blocked / done), registers a resume command so herdr restarts it after
 a server restart, sends a herdr notification at the end, and stays open so the
 final state is still visible when you come back.
+
+On macOS the run keeps the Mac from idle-sleeping until it ends (caffeinate), since
+sleep pauses every task; --allow-sleep turns this off.
 
 Python 3.9+, standard library only.
 """
@@ -685,6 +688,39 @@ class Herdr:
                    "--seq", self._seq())
 
 
+class KeepAwake:
+    """Keeps a Mac from idle-sleeping while the run lasts: a sleeping Mac pauses every worker, check
+    and usage-limit wait. Runs `caffeinate -i -w <our pid>`, so caffeinate also ends by itself when this
+    process dies, even on a crash or SIGKILL. A no-op on other systems or without caffeinate."""
+
+    def __init__(self):
+        self.proc = None
+
+    def start(self) -> bool:
+        exe = shutil.which("caffeinate") if sys.platform == "darwin" else None
+        if not exe:
+            return False
+        try:
+            # Own session: Ctrl+C in the terminal must not end it while the run saves its state.
+            self.proc = subprocess.Popen([exe, "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         start_new_session=True)
+        except OSError:
+            return False
+        return True
+
+    def stop(self) -> None:
+        p, self.proc = self.proc, None
+        if p is None or p.poll() is not None:
+            return
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+
 GIT_INDEX_LOCK_IN_ERROR = re.compile(r"'([^'\n]*index\.lock)'")   # "Unable to create '…/index.lock': File exists"
 GIT_LOCK_WAIT_S = 15    # how long an index.lock in the way may take to go away before git() gives up
 GIT_LOCK_MIN_AGE_S = 2  # a younger lock is still being used: don't even look for its owner
@@ -1025,6 +1061,7 @@ class Runner:
         self.limited_until = {}         # account index -> epoch seconds its usage limit is expected to reset
         self.session_acct = {}          # session id -> account index (a session only resumes on its account)
         self.herdr = Herdr(disabled=args.dry_run)
+        self.awake = KeepAwake()
         self.current = ""               # short description of what is running, for herdr
         self._elapsed_base = self.state["elapsed_seconds"]   # time from earlier invocations
         self._run_t0 = time.time()
@@ -1932,6 +1969,10 @@ class Runner:
                  + (f" (accounts: {', '.join(a['label'] for a in self.accounts)})" if len(self.accounts) > 1 else ""))
         if self.herdr.enabled:
             self.log(f"herdr detected (pane {self.herdr.pane}): reporting state to the sidebar")
+        if not getattr(self.args, "allow_sleep", False) and self.awake.start():
+            atexit.register(self.awake.stop)
+            self.log("keeping this Mac awake until the run ends (caffeinate; --allow-sleep turns this off). "
+                     "Closing a MacBook's lid still puts it to sleep")
         self.herdr_progress("preparing worktree")
         self.ensure_worktree()
         self.state.pop("final_verify", None)    # stale once the plan is run again
@@ -2010,6 +2051,7 @@ class Runner:
                 sys.exit(130)
         self.save()
         self.stopkey.close()
+        self.awake.stop()       # the Mac may sleep again while the pane waits for Enter
         summary = self.short_summary()
         self.log(f"finished. {summary}. Report: {self.run_dir / 'REPORT.md'}")
         if self.args.notify_cmd:
@@ -2195,6 +2237,8 @@ class Runner:
             argv += ["--notify-cmd", a.notify_cmd]
         if a.no_hold:
             argv.append("--no-hold")
+        if getattr(a, "allow_sleep", False):
+            argv.append("--allow-sleep")
         if a.claude_bin != "claude" and "/" not in a.claude_bin:
             argv += ["--claude-bin", a.claude_bin]
         if any("'" in x or any(ord(c) < 32 for c in x) for x in argv) or len(" ".join(argv)) > 8000:
@@ -2370,6 +2414,9 @@ def add_run_options(p):
     p.add_argument("--notify-cmd", help="shell command; receives a one-line summary on stdin when the run ends")
     p.add_argument("--force-clean", action="store_true", help="discard uncommitted changes in the worktree")
     p.add_argument("--no-hold", action="store_true", help="inside herdr: exit when done instead of waiting for Enter")
+    p.add_argument("--allow-sleep", action="store_true",
+                   help="macOS: let the Mac sleep during the run (by default caffeinate keeps it awake "
+                        "until the run ends, since sleep pauses every task)")
     p.add_argument("--claude-bin", "--claude", default=os.environ.get("AUTOPILOT_CLAUDE", "claude"),
                    help="claude command to run workers with: a binary, a shell alias such as claude-work, "
                         "or 'VAR=val claude'. Comma-separate several accounts (claude,claude-work) to switch "
@@ -2378,7 +2425,7 @@ def add_run_options(p):
 
 def passthrough(args):
     out = []
-    for flag in ("retry_failed", "force_clean", "no_hold", "dry_run"):
+    for flag in ("retry_failed", "force_clean", "no_hold", "allow_sleep", "dry_run"):
         if getattr(args, flag):
             out.append("--" + flag.replace("_", "-"))
     for flag in ("only", "notify_cmd"):
